@@ -325,6 +325,8 @@
       const S_MIN = 0.00, S_MAX = 1.50;
       const STEP_B = 0.08, STEP_S = 0.08;
       const HUD_VIS_MS = 1200;
+      const FPS_WARNING_THRESHOLD = 30;        // warn if FPS drops below this
+      const FPS_SAMPLE_SIZE = 60;             // number of frames to average for FPS
 
       // Mouse influence
       const MOUSE_WEIGHT_NOISE = 0.25;
@@ -334,6 +336,12 @@
       // Ripples
       const MAX_RIPPLES = 8;
       const MAX_TOUCH  = 8;  // for local color tint marks
+      
+      // Drag streak
+      const DRAG_PATH_MAX = 20;              // maximum points in drag path
+      const DRAG_WAVE_INTERVAL = 0.08;        // seconds between wave spawns during drag
+      const DRAG_WAVE_AMP = 0.4;              // amplitude of drag-generated waves
+      const DRAG_STREAK_DECAY = 0.15;         // visual streak decay rate
       const TOUCH_COOLDOWN = 0.14;            // seconds between touch mark additions
       const TOUCH_MARK_LIFETIME = 2.2;        // seconds before touch mark expires
       const TOUCH_MIX_FACTOR = 0.30;          // mixing factor for touch mark color tint
@@ -388,8 +396,8 @@
       const BUBBLE_RESTITUTION = 0.00;
       const MERGE_OVERLAP_FRAC = 0.10;
       const MERGE_VREL_MAX     = 0.35;
-      const MERGE_RIPPLE_BASE  = 0.09;
-      const MERGE_RIPPLE_SCALE = 0.1;
+      const MERGE_RIPPLE_BASE  = 0.03;        // Reduced from 0.09 - merge waves should be subtle
+      const MERGE_RIPPLE_SCALE = 0.04;       // Reduced from 0.1 - less pronounced bobbing on merge
       const BUBBLE_TFRIC = 0.50;              // tangential friction during contact
       const PEN_CORR_MAX_FRAC = 0.15;         // max positional correction per frame (fraction of smaller radius)
       const MERGE_ZONE_OVERLAP = 0.05;        // when overlap exceeds this fraction, disable corrections (merge zone) - more lenient
@@ -452,6 +460,15 @@
       let hueA = 0, hueB = 0, hueC = 0;
       let satMul = 1.00, satMulTarget = 1.00;
       let briMul = 1.00, briMulTarget = 1.00;
+      
+      // Performance monitoring
+      let showPerformance = false;
+      const frameTimes = [];
+      let lastFpsWarning = 0;
+      let currentFPS = 0;
+      
+      // Debug mode
+      let debugMode = false;
       const seeds = { rot: Math.random()*1000, A: Math.random()*1000, B: Math.random()*1000+100, C: Math.random()*1000+200 };
       let vSmooth = { x: 0, y: 0 };
       let lastMouseSceneVel = { x: 0, y: 0 };
@@ -460,6 +477,10 @@
       let heart = { x:0, y:0, vx:0, vy:0 };
       const ripples = []; // {x, y, t, amp, col:[r,g,b]}
       let isInteracting = false;
+      
+      // Drag streak tracking
+      const dragPath = []; // {x, y, t} in scene space - stores recent drag positions
+      let lastDragWaveTime = 0;
 
       // --- Palette mixing state ---
       const PAL = PALETTES.map(p => ({
@@ -483,8 +504,10 @@
       const ENERGY_MERGE_BASE = 0.15;         // base energy bump on merge
       const ENERGY_MERGE_SCALE = 0.25;        // energy scale factor based on merged bubble size
       const MERGE_HITE_DECAY = 0.5;           // hit energy decay factor when bubbles merge
-      const POP_RIPPLE_BASE = 0.15;           // base ripple amplitude on pop
-      const POP_RIPPLE_SCALE = 1.25;          // ripple amplitude scale factor based on bubble size
+      const POP_RIPPLE_BASE = 0.08;           // Reduced from 0.15 - individual pop wave amplitude (multiple waves spawned)
+      const POP_RIPPLE_SCALE = 0.12;          // Reduced from 1.25 - scale factor for individual pop waves
+      const POP_WAVE_COUNT = 5;                // Number of small waves to spawn when bubble pops
+      const POP_WAVE_SPREAD = 0.85;            // Fraction of bubble radius to spread waves around (0.85 = near edge)
 
       // Local color touch marks
       const MAX_TOUCH_SAVE = MAX_TOUCH;
@@ -595,6 +618,24 @@
         if (!isFinite(dt) || dt <= 0) dt = 1/60;
         dt = Math.min(dt, 1/30);
         t += dt;
+        
+        // Performance monitoring
+        if (showPerformance) {
+          frameTimes.push(dt);
+          if (frameTimes.length > FPS_SAMPLE_SIZE) {
+            frameTimes.shift();
+          }
+          if (frameTimes.length > 0) {
+            const avgFrameTime = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+            currentFPS = Math.round(1.0 / avgFrameTime);
+            
+            // Warn if FPS drops below threshold (throttled to once per second)
+            if (currentFPS < FPS_WARNING_THRESHOLD && t - lastFpsWarning > 1.0) {
+              console.warn(`Low FPS detected: ${currentFPS} FPS (target: ${FPS_WARNING_THRESHOLD}+)`);
+              lastFpsWarning = t;
+            }
+          }
+        }
 
         if (width <= 0 || height <= 0) return;
 
@@ -627,6 +668,19 @@
         if (!sScene.ok){ sScene.x = sMouseX; sScene.y = sMouseY; sScene.ok = true; }
         sScene.x = lerp(sScene.x, sMouseX, SCENE_SMOOTH);
         sScene.y = lerp(sScene.y, sMouseY, SCENE_SMOOTH);
+        
+        // Validate scene-space cursor
+        sScene.x = validatePhysicsValue(sScene.x, 0, 'sScene.x');
+        sScene.y = validatePhysicsValue(sScene.y, 0, 'sScene.y');
+        lastMouseSceneVel.x = validatePhysicsValue(lastMouseSceneVel.x, 0, 'lastMouseSceneVel.x');
+        lastMouseSceneVel.y = validatePhysicsValue(lastMouseSceneVel.y, 0, 'lastMouseSceneVel.y');
+        
+        // Update drag streak during interaction (handles continuous drag)
+        if (isInteracting && (mouseIsPressed || (touches && touches.length > 0))) {
+          const px = mouseIsPressed ? mouseX : (touches[0]?.x ?? mouseX);
+          const py = mouseIsPressed ? mouseY : (touches[0]?.y ?? mouseY);
+          handleDragStreak(px, py);
+        }
 
         // Touch-friendly velocity fallback
         if (!prevScene.ok) { prevScene.x = sScene.x; prevScene.y = sScene.y; prevScene.ok = true; }
@@ -689,6 +743,12 @@
         { const hsp = Math.hypot(heart.vx, heart.vy); if (hsp > MAX_HEART_SPEED) { const k = MAX_HEART_SPEED / hsp; heart.vx *= k; heart.vy *= k; } }
         heart.x  += heart.vx * dt;
         heart.y  += heart.vy * dt;
+        
+        // Validate heart position and velocity
+        heart.x = validatePhysicsValue(heart.x, 0, 'heart.x');
+        heart.y = validatePhysicsValue(heart.y, 0, 'heart.y');
+        heart.vx = validatePhysicsValue(heart.vx, 0, 'heart.vx');
+        heart.vy = validatePhysicsValue(heart.vy, 0, 'heart.vy');
 
         // Constrain heart center
         const halfXH = Math.max(0.05, (width/height)*0.5 - HEART_BOUND_MARGIN);
@@ -770,6 +830,13 @@
           if (sp > MAX_BLOB_SPEED) { const k = MAX_BLOB_SPEED / sp; b.vx *= k; b.vy *= k; }
           b.x  += b.vx * dt;
           b.y  += b.vy * dt;
+          
+          // Validate blob position, velocity, and radius
+          b.x = validatePhysicsValue(b.x, heart.x, `blob[${i}].x`);
+          b.y = validatePhysicsValue(b.y, heart.y, `blob[${i}].y`);
+          b.vx = validatePhysicsValue(b.vx, 0, `blob[${i}].vx`);
+          b.vy = validatePhysicsValue(b.vy, 0, `blob[${i}].vy`);
+          b.r = validatePhysicsValue(b.r, 0.22, `blob[${i}].r`);
 
           // borders
           const baseHX = (width/height)*0.5, baseHY = 0.5;
@@ -829,8 +896,15 @@
             const F  = BUBBLE_G * m1 * m2 / (d2 + eps2);
             const ax =  F * nx / m1, ay =  F * ny / m1;
             const bx = -F * nx / m2, by = -F * ny / m2;
-            bi.vx += ax * dt; bi.vy += ay * dt;
-            bj.vx += bx * dt; bj.vy += by * dt;
+            
+            // Validate forces before applying
+            const axSafe = validatePhysicsValue(ax, 0, `bubble[${i}].ax`);
+            const aySafe = validatePhysicsValue(ay, 0, `bubble[${i}].ay`);
+            const bxSafe = validatePhysicsValue(bx, 0, `bubble[${j}].bx`);
+            const bySafe = validatePhysicsValue(by, 0, `bubble[${j}].by`);
+            
+            bi.vx += axSafe * dt; bi.vy += aySafe * dt;
+            bj.vx += bxSafe * dt; bj.vy += bySafe * dt;
 
             // adhesion halo when almost touching
             const sumR = bi.r + bj.r;
@@ -893,9 +967,14 @@
                 const corr1Clamped = Math.min(corr1, maxCorr);
                 const corr2Clamped = Math.min(corr2, maxCorr);
                 
-                // Apply separation
-                bi.x -= nx * corr1Clamped; bi.y -= ny * corr1Clamped;
-                bj.x += nx * corr2Clamped; bj.y += ny * corr2Clamped;
+                // Apply separation (validate corrections)
+                const corr1X = validatePhysicsValue(corr1Clamped * nx, 0, `bubble[${i}].corrX`);
+                const corr1Y = validatePhysicsValue(corr1Clamped * ny, 0, `bubble[${i}].corrY`);
+                const corr2X = validatePhysicsValue(corr2Clamped * nx, 0, `bubble[${j}].corrX`);
+                const corr2Y = validatePhysicsValue(corr2Clamped * ny, 0, `bubble[${j}].corrY`);
+                
+                bi.x -= corr1X; bi.y -= corr1Y;
+                bj.x += corr2X; bj.y += corr2Y;
               }
               // In merge zone: do nothing - let adhesion and gravity pull them together naturally
             } else if (inMergeZone && d >= sumR) {
@@ -984,9 +1063,24 @@
           // Safety cap on downward velocity (prevents teleport to bottom)
           if (b.vy < -BUBBLE_VY_DOWN_MAX) b.vy = -BUBBLE_VY_DOWN_MAX;
 
+          // Validate bubble state before integration
+          b.x = validatePhysicsValue(b.x, 0, `bubble[${i}].x`);
+          b.y = validatePhysicsValue(b.y, 0, `bubble[${i}].y`);
+          b.vx = validatePhysicsValue(b.vx, 0, `bubble[${i}].vx`);
+          b.vy = validatePhysicsValue(b.vy, 0, `bubble[${i}].vy`);
+          b.r = validatePhysicsValue(b.r, BUBBLE_MIN_R, `bubble[${i}].r`);
+          if (b.r < BUBBLE_MIN_R) b.r = BUBBLE_MIN_R; // Ensure minimum radius
+          if (b.r > BUBBLE_MAX_R * 2) b.r = BUBBLE_MAX_R * 2; // Cap maximum radius
+          b.hitE = validatePhysicsValue(b.hitE, 0, `bubble[${i}].hitE`);
+          b.hoverT = validatePhysicsValue(b.hoverT || 0, 0, `bubble[${i}].hoverT`);
+          
           // Integrate
           b.x += b.vx * dt;
           b.y += b.vy * dt;
+          
+          // Validate after integration
+          b.x = validatePhysicsValue(b.x, 0, `bubble[${i}].x (post-integrate)`);
+          b.y = validatePhysicsValue(b.y, 0, `bubble[${i}].y (post-integrate)`);
 
           // Borders (soft clamp)
           const margin = 0.02 + b.r;
@@ -1137,6 +1231,16 @@
         shaderProg.setUniform('u_bubPop', bubPopPacked);
 
         rect(-width/2, -height/2, width, height);
+        
+        // Draw drag streak (water trail effect)
+        if (dragPath.length > 1 && isInteracting) {
+          drawDragStreak();
+        }
+        
+        // Debug visualization (drawn on top of shader)
+        if (debugMode) {
+          drawDebugVisualization();
+        }
 
         // envelope-based ripple culling
         const RIPPLE_ENVELOPE_EPS = 0.01;     // minimum envelope value before culling ripple
@@ -1147,6 +1251,11 @@
         }
 
         prevScene.x = sMouseX; prevScene.y = sMouseY;
+        
+        // Update performance HUD
+        if (showPerformance) {
+          updatePerformanceHUD();
+        }
       }
     //
 
@@ -1162,6 +1271,10 @@
       }
       function mousePressed(){
         isInteracting = true;
+        // Clear drag path on new press
+        dragPath.length = 0;
+        lastDragWaveTime = t;
+        
         spawnRipple(mouseX, mouseY, 0.6);
         flickBlob(mouseX, mouseY);
         bumpEnergy(ENERGY_CLICK_BUMP, lastMouseSceneVel.x || (Math.random()*2 - 1));
@@ -1169,6 +1282,10 @@
       }
       function touchStarted(){
         isInteracting = true;
+        // Clear drag path on new touch
+        dragPath.length = 0;
+        lastDragWaveTime = t;
+        
         const tx = touches[0]?.x ?? mouseX, ty = touches[0]?.y ?? mouseY;
         spawnRipple(tx, ty, 0.6);
         flickBlob(tx, ty);
@@ -1177,19 +1294,356 @@
       }
       function keyPressed(){
         if (key === '0'){ satMulTarget = 1.00; briMulTarget = 1.00; showHUD(); }
+        if (key === 'f' || key === 'F'){ 
+          showPerformance = !showPerformance;
+          if (!showPerformance) {
+            // Hide performance HUD
+            if (hud) hud.style.opacity = '0';
+          } else {
+            // Show performance HUD
+            updatePerformanceHUD();
+          }
+        }
+        if (key === 'd' || key === 'D'){ 
+          debugMode = !debugMode;
+          console.log('Debug mode:', debugMode ? 'ON' : 'OFF');
+        }
       }
-      function mouseReleased(){ isInteracting = false; return false; }
-      function touchEnded(){ isInteracting = false; return false; }
+      function mouseReleased(){ 
+        isInteracting = false;
+        // Clear drag path on release
+        dragPath.length = 0;
+        return false; 
+      }
+      function touchEnded(){ 
+        isInteracting = false;
+        // Clear drag path on release
+        dragPath.length = 0;
+        return false; 
+      }
+      
+      /**
+       * Handles mouse drag - creates wake waves along drag path.
+       * Called during mouse drag to spawn waves that push bubbles away from the drag direction.
+       * @returns {void}
+       */
+      function mouseDragged(){
+        if (!isInteracting) return;
+        handleDragStreak(mouseX, mouseY);
+        return false;
+      }
+      
+      /**
+       * Handles touch drag - creates wake waves along drag path.
+       * @returns {void}
+       */
+      function touchMoved(){
+        if (!isInteracting || touches.length === 0) return;
+        const tx = touches[0].x ?? mouseX;
+        const ty = touches[0].y ?? mouseY;
+        handleDragStreak(tx, ty);
+        return false;
+      }
+      
+      /**
+       * Processes drag streak: tracks path and spawns waves along it.
+       * Creates wake effect that pushes bubbles away from drag direction.
+       * @param {number} px - Screen X coordinate
+       * @param {number} py - Screen Y coordinate
+       * @returns {void}
+       */
+      function handleDragStreak(px, py){
+        const sx = (px / width  - 0.5) * (width / height);
+        const sy = (0.5 - py / height);
+        
+        // Add current position to drag path
+        dragPath.push({ x: sx, y: sy, t: t });
+        if (dragPath.length > DRAG_PATH_MAX) {
+          dragPath.shift();
+        }
+        
+        // Spawn waves along drag path at intervals (for bubble physics interaction)
+        // Note: Visual streak is drawn separately, these waves are for pushing bubbles
+        if (t - lastDragWaveTime >= DRAG_WAVE_INTERVAL && dragPath.length >= 2) {
+          const current = dragPath[dragPath.length - 1];
+          const prev = dragPath[dragPath.length - 2];
+          
+          // Calculate drag direction
+          const dx = current.x - prev.x;
+          const dy = current.y - prev.y;
+          const dragDist = Math.hypot(dx, dy);
+          
+          if (dragDist > 1e-6) {
+            // Spawn wave at current position (color sampled from background)
+            const col = sampleBaseColorAt(current.x, current.y);
+            ripples.push({ 
+              x: current.x, 
+              y: current.y, 
+              t: t, 
+              amp: DRAG_WAVE_AMP, 
+              col: col 
+            });
+            if (ripples.length > MAX_RIPPLES) ripples.shift();
+            
+            lastDragWaveTime = t;
+          }
+        }
+      }
 
       // ===== helpers =====
+      /**
+       * Validates and fixes NaN/Infinity values in physics calculations.
+       * Logs warnings in debug mode and returns safe default values.
+       * @param {number} value - Value to validate
+       * @param {number} defaultValue - Default value if invalid
+       * @param {string} context - Context string for logging (optional)
+       * @returns {number} Valid number or defaultValue
+       */
+      function validatePhysicsValue(value, defaultValue = 0, context = '') {
+        if (!isFinite(value)) {
+          if (debugMode && context) {
+            console.warn(`Invalid physics value in ${context}:`, value, '→', defaultValue);
+          }
+          return defaultValue;
+        }
+        return value;
+      }
+      
+      /**
+       * Validates and fixes a 2D position vector (x, y).
+       * @param {Object} pos - Object with x, y properties
+       * @param {Object} defaultPos - Default position {x, y}
+       * @param {string} context - Context string for logging
+       * @returns {Object} Valid position object
+       */
+      function validatePosition(pos, defaultPos = {x: 0, y: 0}, context = '') {
+        const x = validatePhysicsValue(pos.x, defaultPos.x, context + '.x');
+        const y = validatePhysicsValue(pos.y, defaultPos.y, context + '.y');
+        return { x, y };
+      }
+      
       function showHUD(){
         if (!hud) return;
+        if (showPerformance) {
+          // Don't override performance display
+          return;
+        }
         const satPct = Math.round(satMulTarget * 100);
         const briPct = Math.round(briMulTarget * 100);
         hud.textContent = `Saturation: ${satPct}% | Brightness: ${briPct}%`;
         hud.style.opacity = '1';
         if (hudTimer) clearTimeout(hudTimer);
         hudTimer = setTimeout(() => { hud.style.opacity = '0'; }, HUD_VIS_MS);
+      }
+      
+      function updatePerformanceHUD(){
+        if (!hud) return;
+        const bubbleCount = bubbles.length;
+        const rippleCount = ripples.length;
+        const touchCount = touchMarks.length;
+        const fpsColor = currentFPS >= 60 ? '#4ade80' : (currentFPS >= 30 ? '#fbbf24' : '#f87171');
+        hud.innerHTML = `<b style="color:${fpsColor}">${currentFPS} FPS</b> | Bubbles: ${bubbleCount} | Ripples: ${rippleCount} | Touches: ${touchCount}`;
+        hud.style.opacity = '1';
+        if (hudTimer) clearTimeout(hudTimer);
+        // Keep performance HUD visible (no auto-hide)
+      }
+      
+      /**
+       * Draws visual drag streak (water trail effect) during mouse drag.
+       * Creates a continuous fading trail that looks like a boat wake, using background colors.
+       * @returns {void}
+       */
+      function drawDragStreak(){
+        if (dragPath.length < 2) return;
+        
+        // Switch to 2D screen space for overlay drawing
+        push();
+        resetMatrix();
+        camera();
+        if (typeof hint === 'function') {
+          hint(DISABLE_DEPTH_TEST);
+        }
+        
+        // Convert scene space to screen space helper
+        const sceneToScreen = (sx, sy) => {
+          const aspect = width / height;
+          const screenX = (sx / aspect + 0.5) * width;
+          const screenY = (0.5 - sy) * height;
+          return { x: screenX, y: screenY };
+        };
+        
+        noFill();
+        
+        // Draw continuous trail - sample background color at each point for natural look
+        for (let i = 1; i < dragPath.length; i++) {
+          const age = t - dragPath[i].t;
+          const fade = Math.max(0, 1 - age / DRAG_STREAK_DECAY);
+          
+          if (fade > 0.02) { // Only draw if visible
+            const p1 = sceneToScreen(dragPath[i-1].x, dragPath[i-1].y);
+            const p2 = sceneToScreen(dragPath[i].x, dragPath[i].y);
+            
+            // Sample background color at midpoint for this segment
+            const midX = (dragPath[i-1].x + dragPath[i].x) * 0.5;
+            const midY = (dragPath[i-1].y + dragPath[i].y) * 0.5;
+            const bgCol = sampleBaseColorAt(midX, midY);
+            
+            // Create a lighter, more saturated version for the wake effect
+            const wakeCol = [
+              Math.min(1, bgCol[0] * 1.3 + 0.1),
+              Math.min(1, bgCol[1] * 1.3 + 0.1),
+              Math.min(1, bgCol[2] * 1.3 + 0.1)
+            ];
+            
+            const alpha = fade * 180; // Max opacity for wake
+            
+            // Draw main trail line with variable width (wider when fresh, thinner when old)
+            const width = 2 + fade * 3; // 2-5 pixels wide
+            strokeWeight(width);
+            stroke(wakeCol[0] * 255, wakeCol[1] * 255, wakeCol[2] * 255, alpha);
+            line(p1.x, p1.y, p2.x, p2.y);
+            
+            // Draw subtle glow effect (softer, more transparent)
+            strokeWeight(width * 2);
+            stroke(wakeCol[0] * 255, wakeCol[1] * 255, wakeCol[2] * 255, alpha * 0.25);
+            line(p1.x, p1.y, p2.x, p2.y);
+          }
+        }
+        
+        // Clean up old path points (older than decay time)
+        while (dragPath.length > 0 && (t - dragPath[0].t) > DRAG_STREAK_DECAY) {
+          dragPath.shift();
+        }
+        
+        if (typeof hint === 'function') {
+          hint(ENABLE_DEPTH_TEST);
+        }
+        pop();
+      }
+      
+      /**
+       * Draws debug visualization overlays: merge zones, collision radii, coordinate axes.
+       * Uses 2D drawing mode to overlay on top of the shader output.
+       * @returns {void}
+       */
+      function drawDebugVisualization(){
+        // Switch to 2D screen space for overlay drawing
+        push();
+        resetMatrix();
+        camera();
+        if (typeof hint === 'function') {
+          hint(DISABLE_DEPTH_TEST);
+        }
+        
+        // Convert scene space to screen space helper
+        // Scene space: x ∈ [-aspect/2, +aspect/2], y ∈ [-0.5, +0.5]
+        // Screen space: x ∈ [0, width], y ∈ [0, height] (top-left origin)
+        const sceneToScreen = (sx, sy) => {
+          const aspect = width / height;
+          const screenX = (sx / aspect + 0.5) * width;
+          const screenY = (0.5 - sy) * height; // Flip Y: scene +Y is up, screen +Y is down
+          return { x: screenX, y: screenY };
+        };
+        
+        const sceneToScreenRadius = (sr) => {
+          return sr * height; // Scene radius to screen pixels
+        };
+        
+        strokeWeight(1);
+        noFill();
+        
+        // Draw coordinate system axes (scene space origin)
+        const origin = sceneToScreen(0, 0);
+        stroke(255, 100, 100, 200);
+        line(origin.x - 20, origin.y, origin.x + 20, origin.y); // X axis
+        line(origin.x, origin.y - 20, origin.x, origin.y + 20); // Y axis
+        textAlign(CENTER, CENTER);
+        fill(255, 100, 100, 200);
+        noStroke();
+        text('O', origin.x, origin.y - 25);
+        
+        // Draw bubbles with collision radii and merge zones
+        for (let i = 0; i < bubbles.length; i++) {
+          const b = bubbles[i];
+          const pos = sceneToScreen(b.x, b.y);
+          const radius = sceneToScreenRadius(b.r);
+          
+          // Bubble collision radius
+          stroke(100, 200, 255, 150);
+          circle(pos.x, pos.y, radius * 2);
+          
+          // Bubble ID
+          fill(255, 255, 255, 200);
+          noStroke();
+          textAlign(CENTER, CENTER);
+          text(i, pos.x, pos.y);
+          
+          // Check for nearby bubbles (merge zone visualization)
+          for (let j = i + 1; j < bubbles.length; j++) {
+            const bj = bubbles[j];
+            const dx = bj.x - b.x, dy = bj.y - b.y;
+            const d = Math.hypot(dx, dy);
+            const sumR = b.r + bj.r;
+            const minR = Math.min(b.r, bj.r);
+            const gap = d - sumR;
+            
+            // Check if in merge zone
+            const rvx = bj.vx - b.vx, rvy = bj.vy - b.vy;
+            const nx = dx / (d + 1e-6), ny = dy / (d + 1e-6);
+            const vn = rvx * nx + rvy * ny;
+            const inMergeZone = (gap < minR * MERGE_ZONE_GAP_FRAC || d < sumR) && Math.abs(vn) < MERGE_ZONE_VREL;
+            
+            if (d < sumR * 1.2) { // Only draw if bubbles are close
+              const pos2 = sceneToScreen(bj.x, bj.y);
+              
+              // Draw line between bubbles
+              stroke(255, 200, 100, inMergeZone ? 255 : 100);
+              line(pos.x, pos.y, pos2.x, pos2.y);
+              
+              // Draw merge zone indicator
+              if (inMergeZone) {
+                const midX = (pos.x + pos2.x) / 2;
+                const midY = (pos.y + pos2.y) / 2;
+                fill(255, 200, 100, 150);
+                noStroke();
+                circle(midX, midY, 8);
+                fill(255, 255, 255, 255);
+                textAlign(CENTER, CENTER);
+                text('M', midX, midY);
+              }
+            }
+          }
+        }
+        
+        // Draw blob positions (metaball centers)
+        stroke(200, 100, 255, 150);
+        noFill();
+        for (let i = 0; i < blobs.length; i++) {
+          const blob = blobs[i];
+          const pos = sceneToScreen(blob.x, blob.y);
+          const radius = sceneToScreenRadius(blob.r);
+          circle(pos.x, pos.y, radius * 2);
+          
+          // Blob ID
+          fill(200, 100, 255, 200);
+          noStroke();
+          textAlign(CENTER, CENTER);
+          text(`B${i}`, pos.x, pos.y);
+        }
+        
+        // Draw cursor position
+        const cursorPos = sceneToScreen(sScene.x, sScene.y);
+        stroke(100, 255, 100, 200);
+        noFill();
+        circle(cursorPos.x, cursorPos.y, sceneToScreenRadius(CURSOR_BUBBLE_SIGMA) * 2);
+        fill(100, 255, 100, 200);
+        textAlign(CENTER, CENTER);
+        text('C', cursorPos.x, cursorPos.y - 15);
+        
+        if (typeof hint === 'function') {
+          hint(ENABLE_DEPTH_TEST);
+        }
+        pop();
       }
       
       // Interaction → energy/dir bumps (keeps palette motion lively)
@@ -1263,7 +1717,16 @@
         }
       }
 
-      // Approximate background colour at a scene-space point
+      /**
+       * Approximates the background color at a given scene-space point.
+       * Blends between colorA and colorB based on gradient axis projection,
+       * then adds heart color (colorC) based on distance from heart center.
+       * Used for sampling ripple colors at click/touch locations.
+       * 
+       * @param {number} sx - Scene-space X coordinate
+       * @param {number} sy - Scene-space Y coordinate
+       * @returns {number[]} RGB color array [r, g, b] in range [0, 1]
+       */
       function sampleBaseColorAt(sx, sy){
         const ax = Math.cos(angle), ay = Math.sin(angle);
         const tproj = sx * ax + sy * ay;
@@ -1277,6 +1740,12 @@
       }
 
       // Bubbles helpers
+      /**
+       * Spawns a new bubble at the bottom of the screen with random size and position.
+       * Larger bubbles have higher target rise velocity (buoyancy effect).
+       * Maintains MAX_BUBBLES limit by removing oldest bubble if needed.
+       * @returns {void}
+       */
       function spawnBubble(){
         const halfX = (width/height)*0.5;
         const x = (Math.random()*2 - 1) * (halfX - 0.06);
@@ -1296,15 +1765,49 @@
         return BUBBLE_RIPPLE_MIN * (1 - t) + BUBBLE_RIPPLE_MAX * t;
       }
 
+      /**
+       * Pops a bubble, triggering visual effects and energy bump.
+       * Sets popAge to start pop animation, adds interaction energy based on bubble size,
+       * and optionally spawns multiple small ripple waves at random points around the bubble's perimeter,
+       * simulating droplets hitting the water at different locations.
+       * @param {Object} b - Bubble object to pop
+       * @param {boolean} [spawnShock=true] - Whether to spawn ripple waves
+       * @returns {void}
+       */
       function popBubble(b, spawnShock=true){
         if (b.popAge > 0) return;
         b.popAge = 1e-6;
         const tSize = bubbleSizeNorm(b.r);
         bumpEnergy(ENERGY_POP_BASE + ENERGY_POP_SCALE*tSize, (Math.random()<0.5?-1:1));
         if (spawnShock){
-          const amp = POP_RIPPLE_BASE + POP_RIPPLE_SCALE * tSize;
-          ripples.push({ x:b.x, y:b.y, t:t, amp, col: sampleBaseColorAt(b.x, b.y) });
-          if (ripples.length > MAX_RIPPLES) ripples.shift();
+          // Spawn multiple small waves at random points around bubble's perimeter
+          // This simulates droplets from the pop hitting the water at different locations
+          const baseAmp = POP_RIPPLE_BASE + POP_RIPPLE_SCALE * tSize;
+          const spreadRadius = b.r * POP_WAVE_SPREAD; // Waves spawn near the bubble's edge
+          
+          for (let i = 0; i < POP_WAVE_COUNT; i++) {
+            // Random angle around the bubble
+            const angle = Math.random() * TAU;
+            // Random distance from center (near the edge)
+            const dist = spreadRadius * (0.6 + Math.random() * 0.4); // 60-100% of spread radius
+            const waveX = b.x + Math.cos(angle) * dist;
+            const waveY = b.y + Math.sin(angle) * dist;
+            
+            // Slight amplitude variation for more natural look
+            const ampVariation = 0.7 + Math.random() * 0.6; // 70-130% of base amplitude
+            const amp = baseAmp * ampVariation;
+            
+            ripples.push({ 
+              x: waveX, 
+              y: waveY, 
+              t: t, 
+              amp: amp, 
+              col: sampleBaseColorAt(waveX, waveY) 
+            });
+            
+            // Maintain MAX_RIPPLES limit
+            if (ripples.length > MAX_RIPPLES) ripples.shift();
+          }
         }
       }
 
@@ -1312,6 +1815,18 @@
       function clamp01(x){ return Math.max(0, Math.min(1, x)); }
       function bubbleSizeNorm(r){ return clamp01((r - BUBBLE_MIN_R) / (BUBBLE_MAX_R - BUBBLE_MIN_R)); }
 
+      /**
+       * Merges two bubbles into one, preserving mass-weighted position and velocity.
+       * The merged bubble's radius is calculated from the sum of areas (r² = r1² + r2²).
+       * Spawns a ripple at the merge location and adds interaction energy.
+       * 
+       * Critical: This function modifies the bubbles array by replacing bubble[i] and removing bubble[j].
+       * The caller must account for the array shift when iterating (typically uses j-- after merge).
+       * 
+       * @param {number} i - Index of first bubble in bubbles array
+       * @param {number} j - Index of second bubble in bubbles array (must be > i)
+       * @returns {void}
+       */
       function mergePair(i, j){
         const bi = bubbles[i], bj = bubbles[j];
         const m1 = bMass(bi), m2 = bMass(bj), m = m1 + m2;
@@ -1329,6 +1844,7 @@
         };
         bubbles.splice(j, 1);
 
+        // Spawn a subtle wave at merge location (weaker than click waves to avoid excessive bobbing)
         const amp = MERGE_RIPPLE_BASE + MERGE_RIPPLE_SCALE * sizeNorm;
         ripples.push({ x, y, t: t, amp, col: sampleBaseColorAt(x, y) });
         if (ripples.length > MAX_RIPPLES) ripples.shift();
@@ -1346,6 +1862,18 @@
       function easeDT(basePerFrame, dt){ return 1 - Math.pow(1 - basePerFrame, dt * 60); }
       function smoothstep(a,b,x){ const t = clamp((x-a)/(b-a), 0, 1); return t*t*(3-2*t); }
 
+      /**
+       * Updates a color's hue by smoothly interpolating toward a noise-driven target.
+       * The target hue wanders around the base hue with mouse-influenced bias.
+       * Used for palette color A, B, or C to create organic color drift.
+       * 
+       * @param {string} label - Color label: 'A', 'B', or 'C'
+       * @param {Object} base - Base HSB color object with {h, s, v} properties
+       * @param {number} seed - Noise seed offset for this color
+       * @param {number} biasX - Mouse influence bias in X direction
+       * @param {number} biasY - Mouse influence bias in Y direction
+       * @returns {void}
+       */
       function updateHue(label, base, seed, biasX, biasY){
         const nH = noise(t * (SPEED_COLOR) + seed + biasX * 0.25 + biasY * 0.2);
         const deltaH = (nH - 0.5) * 2 * HUE_JITTER_DEG;
