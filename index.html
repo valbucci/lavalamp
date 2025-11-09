@@ -36,7 +36,7 @@
 
     <!-- Fragment shader -->
 <script id="fragShader" type="x-shader/x-fragment">
-  precision mediump float;
+  precision highp float;
 
   // ===== uniforms from JS =====
   uniform vec2  u_resolution;
@@ -79,6 +79,10 @@
   uniform vec2  u_cursorPos;   // scene-space cursor
   uniform vec2  u_cursorVel;   // scene-space cursor velocity (units/sec)
   uniform float u_interact;    // 1.0 when ripples exist, else 0.0
+  
+  // Swirling gradient control
+  uniform float u_swirlSpeed;  // swirl animation speed (0.0 = static, 1.0 = normal speed)
+  uniform float u_swirlIntensity; // swirl pattern intensity (0.0 = linear, 1.0 = full swirl)
 
   // ===== bubbles =====
   const int MAX_BUBBLES = 24;
@@ -137,10 +141,16 @@
 
       vec2  d    = p - u_ripples[i].xy;
       float dist = length(d) + 1e-6;
+      // Clamp dist to prevent extreme values
+      dist = clamp(dist, 0.0, 10.0);
       vec2  nd   = d / dist;
 
       float phaseDist = dist - WAVE_SPEED * age;
+      // Clamp phaseDist to prevent extreme exp() values
+      phaseDist = clamp(phaseDist, -50.0, 50.0);
       float envelope  = exp( - (phaseDist*phaseDist) / (2.0 * WAVE_SIGMA * WAVE_SIGMA) ) * exp(-WAVE_DECAY * age);
+      // Clamp envelope to prevent overflow
+      envelope = clamp(envelope, 0.0, 10.0);
       float carrier   = cos(6.2831853 * WAVE_FREQ * phaseDist);
 
       // Cursor hover → ring deformation
@@ -154,12 +164,18 @@
       float sN = 1.0 - 0.45 * hover * crest;
       float sT = 1.0 + 0.85 * hover * crest;
       float distDef = length(vec2(dN * sN, dT * sT));
+      // Clamp distDef to prevent extreme values
+      distDef = clamp(distDef, 0.0, 10.0);
 
       float phaseDist2 = distDef - WAVE_SPEED * age;
+      // Clamp phaseDist2 to prevent extreme exp() values
+      phaseDist2 = clamp(phaseDist2, -50.0, 50.0);
       float envelope2  = exp( - (phaseDist2*phaseDist2) / (2.0 * WAVE_SIGMA * WAVE_SIGMA) ) * exp(-WAVE_DECAY * age);
+      // Clamp envelope2 to prevent overflow
+      envelope2 = clamp(envelope2, 0.0, 10.0);
       float carrier2   = cos(6.2831853 * WAVE_FREQ * phaseDist2);
 
-      float att2       = envelope2 / sqrt(1.0 + WAVE_ATTEN * distDef);
+      float att2       = envelope2 / sqrt(max(1.0, 1.0 + WAVE_ATTEN * distDef));
       float damp       = 1.0 - 0.35 * hover * crest;
       disp += nd * (att2 * carrier2 * damp) * RIPPLE_DISP * u_rippleAmp[i];
 
@@ -175,6 +191,8 @@
       ringOverlay += (tint - baseCol) * gain;
     }
 
+    // Clamp displacement to prevent extreme values
+    disp = clamp(disp, vec2(-0.5), vec2(0.5));
     vec2 p2 = p + disp;
 
     // ---------- HEART (metaballs) ----------
@@ -182,9 +200,12 @@
     for (int i = 0; i < MAX_BLOBS; i++) {
       float active = step(float(i), u_blobCount - 0.5);
       vec2  c = u_blobPos[i];
-      float r = u_blobRad[i];
+      float r = max(u_blobRad[i], 0.001); // Prevent division by zero
       vec2  q = p2 - c;
-      float g = exp(-(dot(q,q)) / (2.0 * r * r));
+      float dist2 = dot(q, q);
+      // Clamp dist2 to prevent extreme exp() values
+      dist2 = clamp(dist2, 0.0, 100.0);
+      float g = exp(-dist2 / (2.0 * r * r));
       F += g * active;
     }
 
@@ -192,12 +213,38 @@
     float wC_meta = smoothstep(iso*0.70, iso, F);
 
     vec2 center = u_mouse * 0.06 * u_mspeed + u_heart;
-    float baseG = exp(- dot(p2 - center, p2 - center) / (2.0 * 0.18 * 0.18));
+    vec2 centerDist = p2 - center;
+    float centerDist2 = clamp(dot(centerDist, centerDist), 0.0, 100.0);
+    float baseG = exp(- centerDist2 / (2.0 * 0.18 * 0.18));
+    baseG = clamp(baseG, 0.0, 1.0);
     wC_meta = max(wC_meta, baseG * 0.25);
 
-    // ---------- BASE GRADIENT ----------
+    // ---------- BASE GRADIENT (Wobbly Transition Line) ----------
     vec2 axis = vec2(cos(u_angle), sin(u_angle));
-    float ramp = smoothstep(-0.7, 0.7, dot(p2, axis));
+    
+    // Base dot product gives distance from transition line (perpendicular to axis)
+    float baseDot = dot(p2, axis);
+    
+    // Create wobbly transition line by adding noise-based offset perpendicular to axis
+    // The wobble should be perpendicular to the gradient axis
+    vec2 perpAxis = vec2(-axis.y, axis.x); // Perpendicular to axis
+    
+    // Sample noise along the axis (for consistent wobble along the line)
+    // and perpendicular to it (for the wobble amount)
+    float wobbleTime = u_time * 0.12 * u_swirlSpeed;
+    vec2 wobbleCoord = vec2(
+      dot(p2, axis) * 3.0 + wobbleTime * 0.5,  // Along the axis
+      dot(p2, perpAxis) * 4.0 + wobbleTime * 0.3  // Perpendicular (for variation)
+    );
+    
+    // Get noise value for wobble amount
+    float wobbleAmount = fbm(wobbleCoord) * u_swirlIntensity * 0.08; // Max wobble offset
+    
+    // Apply wobble offset perpendicular to axis
+    float wobblyDot = baseDot + wobbleAmount;
+    
+    // Create smooth transition with the wobbly line
+    float ramp = smoothstep(-0.7, 0.7, wobblyDot);
     float wA0 = 1.0 - ramp;
     float wB0 = ramp;
 
@@ -217,7 +264,9 @@
       float age    = (u_time - u_touchPosT[i].z);
       float alive  = active * step(0.0, age);
       vec2  d      = p2 - u_touchPosT[i].xy;
-      float w      = alive * exp(-dot(d,d) / (2.0 * TOUCH_SIGMA * TOUCH_SIGMA)) * exp(-age / TOUCH_TAU);
+      float dist2  = clamp(dot(d, d), 0.0, 100.0);
+      float w      = alive * exp(-dist2 / (2.0 * TOUCH_SIGMA * TOUCH_SIGMA)) * exp(-age / TOUCH_TAU);
+      w = clamp(w, 0.0, 1.0);
       touchDelta  += (u_touchCol[i] - u_colorC) * w;
     }
     vec3 colCGradient2 = clamp(colCGradient + touchDelta * wC_meta * 0.6, 0.0, 1.0);
@@ -247,23 +296,36 @@
 
       float elong = clamp(bub.w, 0.0, 0.65);
       vec2 scale = vec2(1.0 + 0.30*elong, 1.0 - 0.40*elong);
+      // Prevent division by zero in scale
+      scale = max(scale, vec2(0.01, 0.01));
       vec2 dbe = vec2(db.x/scale.x, db.y/scale.y);
       float dist = length(dbe);
+      // Clamp dist to prevent extreme values (bubbles can be up to ~0.5 units from center)
+      dist = clamp(dist, 0.0, 2.0);
 
-      float t0   = clamp(1.0 - dist / r, 0.0, 1.0);
+      // Prevent division by zero
+      float safeR = max(r, 0.001);
+      float t0   = clamp(1.0 - dist / safeR, 0.0, 1.0);
       float body = t0 * t0;
 
-      float sigR = max(0.012, r * 0.12);
-      float rim  = exp(-(dist - r*0.88)*(dist - r*0.88) / (2.0 * sigR * sigR));
+      float sigR = max(0.012, safeR * 0.12);
+      // Clamp rim calculation to prevent extreme values
+      float rimDist = clamp(dist - safeR*0.88, -10.0, 10.0);
+      float rim  = exp(-(rimDist*rimDist) / (2.0 * sigR * sigR));
+      rim = clamp(rim, 0.0, 1.0);
 
       float popMask = 1.0;
       float ring = 0.0;
       if (popAge > 0.0) {
         popMask = clamp(1.0 - popAge / 0.10, 0.0, 1.0);
-        float pr = r*0.90 + popAge * (0.45 + 0.15*r);
-        float pw = max(0.015, r*0.10);
+        float pr = safeR*0.90 + popAge * (0.45 + 0.15*safeR);
+        float pw = max(0.015, safeR*0.10);
         float dist0 = length(db);
-        ring = exp(- (dist0 - pr)*(dist0 - pr) / (2.0 * pw * pw)) * exp(-3.5 * popAge);
+        // Clamp pop ring calculation to prevent extreme values
+        dist0 = clamp(dist0, 0.0, 2.0);
+        float ringDist = clamp(dist0 - pr, -10.0, 10.0);
+        ring = exp(- (ringDist*ringDist) / (2.0 * pw * pw)) * exp(-3.5 * popAge);
+        ring = clamp(ring, 0.0, 1.0);
       }
 
       vec3 bodyLift = (vec3(1.0) - col) * (0.06 * body * popMask);
@@ -274,8 +336,26 @@
     }
     col = clamp(col + bubAdd, 0.0, 1.0);
 
-    float dither = (hash(gl_FragCoord.xy + u_time) - 0.5) / 255.0;
-    gl_FragColor = vec4(clamp(col + dither, 0.0, 1.0), 1.0);
+    // Dither calculation with time wrapping to prevent precision issues with large time values
+    float timeMod = mod(u_time, 1000.0); // Wrap time to prevent precision loss
+    float dither = (hash(gl_FragCoord.xy + timeMod) - 0.5) / 255.0;
+    vec3 finalCol = clamp(col + dither, 0.0, 1.0);
+    
+    // Validate final color - check for NaN/Infinity and use fallback if invalid
+    // GLSL doesn't have isnan/isinf in all versions, so we check by comparing with itself
+    bool isValid = (finalCol.x == finalCol.x) && (finalCol.y == finalCol.y) && (finalCol.z == finalCol.z);
+    bool isFinite = abs(finalCol.x) < 1e10 && abs(finalCol.y) < 1e10 && abs(finalCol.z) < 1e10;
+    
+    if (!isValid || !isFinite) {
+      // Fallback to safe color (mix of A and B based on position)
+      // Recalculate position since p2 might be invalid
+      vec2 safeP = p + disp;
+      vec2 axis = vec2(cos(u_angle), sin(u_angle));
+      float ramp = smoothstep(-0.7, 0.7, dot(safeP, axis));
+      finalCol = clamp(mix(u_colorA, u_colorB, ramp), 0.0, 1.0);
+    }
+    
+    gl_FragColor = vec4(finalCol, 1.0);
   }
 </script>
 
@@ -394,8 +474,8 @@
 
       // Collision + merge
       const BUBBLE_RESTITUTION = 0.00;
-      const MERGE_OVERLAP_FRAC = 0.10;
-      const MERGE_VREL_MAX     = 0.35;
+      const MERGE_OVERLAP_FRAC = 0.08;        // Reduced from 0.10 - easier to merge
+      const MERGE_VREL_MAX     = 0.55;        // Increased from 0.35 - more lenient velocity threshold
       const MERGE_RIPPLE_BASE  = 0.03;        // Reduced from 0.09 - merge waves should be subtle
       const MERGE_RIPPLE_SCALE = 0.04;       // Reduced from 0.1 - less pronounced bobbing on merge
       const BUBBLE_TFRIC = 0.50;              // tangential friction during contact
@@ -491,11 +571,17 @@
       let palPhase = 0;
       const PAL_SPEED_BASE = 0.10;
       let impulseDir = 0;
+      let impulseDirTarget = 0;  // Smooth target for impulse direction
       let interactionEnergy = 0;
+      let interactionEnergyTarget = 0;  // Smooth target for interaction energy
       let COLOR_SPEED_BOOST = 1;
       const ENERGY_DECAY = 0.85;
       const IMPULSE_DECAY = 1.25;
       const ENERGY_MOUSE_GAIN = 0.65;
+      // Smoothing for energy and impulse to prevent epileptic changes
+      const ENERGY_SMOOTH = 0.15;        // How fast energy lerps to target (lower = smoother)
+      const IMPULSE_SMOOTH = 0.12;       // How fast impulse direction lerps to target (lower = smoother)
+      const IMPULSE_MAX_CHANGE = 0.15;   // Maximum change per bump to prevent rapid direction flips
       const ENERGY_TOUCH_GAIN = 0.40;
       const ENERGY_CLICK_BUMP = 0.35;
       const ENERGY_MERGE_BUMP = 0.30;
@@ -508,6 +594,11 @@
       const POP_RIPPLE_SCALE = 0.12;          // Reduced from 1.25 - scale factor for individual pop waves
       const POP_WAVE_COUNT = 5;                // Number of small waves to spawn when bubble pops
       const POP_WAVE_SPREAD = 0.85;            // Fraction of bubble radius to spread waves around (0.85 = near edge)
+      
+      // Wobbly gradient parameters
+      const SWIRL_SPEED_BASE = 1.0;            // Wobble animation speed (1.0 = normal speed)
+      const SWIRL_INTENSITY_BASE = 1.0;        // Wobble intensity (0.0 = straight line, 1.0 = full wobble)
+      const SWIRL_INTENSITY_ENERGY_BOOST = 0.0; // Additional wobble when interaction energy is high (disabled for now)
 
       // Local color touch marks
       const MAX_TOUCH_SAVE = MAX_TOUCH;
@@ -657,9 +748,16 @@
         const ms = MAX_MOUSE_PX ? (speedPx / MAX_MOUSE_PX) : 0;
 
         // --- Interaction energy: decay + inputs ---
-        interactionEnergy = Math.max(0, interactionEnergy - ENERGY_DECAY * dt);
-        interactionEnergy += ms * ENERGY_MOUSE_GAIN * dt;
-        impulseDir -= impulseDir * IMPULSE_DECAY * dt;
+        // Update targets (decay and mouse input)
+        interactionEnergyTarget = Math.max(0, interactionEnergyTarget - ENERGY_DECAY * dt);
+        interactionEnergyTarget += ms * ENERGY_MOUSE_GAIN * dt;
+        impulseDirTarget -= impulseDirTarget * IMPULSE_DECAY * dt;
+        
+        // Smooth lerp towards targets to prevent rapid changes
+        const energyLerp = easeDT(ENERGY_SMOOTH, dt);
+        const impulseLerp = easeDT(IMPULSE_SMOOTH, dt);
+        interactionEnergy = lerp(interactionEnergy, interactionEnergyTarget, energyLerp);
+        impulseDir = lerp(impulseDir, impulseDirTarget, impulseLerp);
 
         const unit = speedPx > 0.0001 ? { x: vSmooth.x / speedPx, y: vSmooth.y / speedPx } : { x: 0, y: 0 };
         const biasX = unit.x * ms * MOUSE_WEIGHT_NOISE;
@@ -708,10 +806,11 @@
         EASE_HUE_DT = easeDT(EASE_HUE, dt);
         EASE_SV_DT  = easeDT(EASE_SV, dt);
 
-        // rotation wander
-        const SPEED_ROT_EFF = SPEED_ROT * (0.55 + 1.75 * Math.min(1.0, interactionEnergy));
+        // rotation wander (use smoothed energy for smoother changes)
+        const smoothEnergyRot = Math.min(1.0, interactionEnergy);
+        const SPEED_ROT_EFF = SPEED_ROT * (0.55 + 1.75 * smoothEnergyRot);
         angleTarget = map(
-          noise(t * SPEED_ROT_EFF + seeds.rot + (biasX + biasY) * (0.5 + 0.7*interactionEnergy)),
+          noise(t * SPEED_ROT_EFF + seeds.rot + (biasX + biasY) * (0.5 + 0.7*smoothEnergyRot)),
           0, 1, -Math.PI, Math.PI
         );
         angle = lerpAngle(angle, angleTarget, easeDT(EASE_ROT, dt));
@@ -831,7 +930,7 @@
             b.vy += lastMouseSceneVel.y * MOUSE_BLOB_PUSH * dt * 30.0;
           }
 
-          if (touchingBlob) interactionEnergy += ENERGY_TOUCH_GAIN * dt;
+          if (touchingBlob) interactionEnergyTarget += ENERGY_TOUCH_GAIN * dt;
 
           // damping, clamp & integrate
           b.vx *= isFinite(dampB) ? dampB : BLOB_DAMP_PER_SEC;
@@ -950,7 +1049,12 @@
               
               // ASSERTION: Merge must happen before corrections (critical invariant)
               // Merge condition check FIRST (before any corrections)
-              if (overlap > MERGE_OVERLAP_FRAC * minR && Math.abs(vn) < MERGE_VREL_MAX){
+              // Primary merge check: sufficient overlap and low relative velocity
+              const canMerge = overlap > MERGE_OVERLAP_FRAC * minR && Math.abs(vn) < MERGE_VREL_MAX;
+              // Secondary merge check: if in merge zone and overlapping, allow merge with relaxed velocity
+              const canMergeInZone = inMergeZone && overlap > MERGE_OVERLAP_FRAC * 0.5 * minR && Math.abs(vn) < MERGE_ZONE_VREL;
+              
+              if (canMerge || canMergeInZone){
                 mergePair(i, j);
                 j--;  // skip remaining processing for this pair
                 continue;  // continue j-loop, skip separation
@@ -1130,12 +1234,15 @@
 
         // ==== Rendering: Color & Palette ====
         // --- Palette phase update ---
+        // Use smoothed values for smoother direction changes
         const dirNoise = (noise(t*0.05 + seeds.rot*4) - 0.5);
         const dir = Math.max(-1, Math.min(1, dirNoise*0.8 + impulseDir*0.8));
-        const speed = PAL_SPEED_BASE * (0.25 + 1.85 * Math.min(1.0, interactionEnergy))
+        // Smooth energy usage to prevent rapid speed changes
+        const smoothEnergy = Math.min(1.0, interactionEnergy);
+        const speed = PAL_SPEED_BASE * (0.25 + 1.85 * smoothEnergy)
                     * (0.45 + 0.55 * Math.abs(dir));
         palPhase += (dir >= 0 ? speed : -speed) * dt;
-        COLOR_SPEED_BOOST = 0.75 + 2.2 * Math.min(1.0, interactionEnergy);
+        COLOR_SPEED_BOOST = 0.75 + 2.2 * smoothEnergy;
 
         // build colors
         const rgbA = hsb2rgb(
@@ -1190,6 +1297,11 @@
         shaderProg.setUniform('u_cursorPos', [isFinite(sScene.x) ? sScene.x : 0, isFinite(sScene.y) ? sScene.y : 0]);
         shaderProg.setUniform('u_cursorVel', [isFinite(lastMouseSceneVel.x) ? lastMouseSceneVel.x : 0, isFinite(lastMouseSceneVel.y) ? lastMouseSceneVel.y : 0]);
         shaderProg.setUniform('u_interact', (isInteracting && ripples.length > 0) ? 1.0 : 0.0);
+        
+        // Swirling gradient uniforms (optionally tied to interaction energy for dynamic response)
+        shaderProg.setUniform('u_swirlSpeed', SWIRL_SPEED_BASE);
+        const swirlIntensity = Math.min(1.0, SWIRL_INTENSITY_BASE + SWIRL_INTENSITY_ENERGY_BOOST * Math.min(1.0, interactionEnergy));
+        shaderProg.setUniform('u_swirlIntensity', clamp(swirlIntensity, 0.0, 1.0));
 
         // wave uniforms
         shaderProg.setUniform('u_waveSpeed', WAVE_JS.SPEED);
@@ -1699,10 +1811,12 @@
       
       // Interaction → energy/dir bumps (keeps palette motion lively)
       function bumpEnergy(amount = 0.2, dirBias = 0){
-      interactionEnergy = Math.min(1.6, interactionEnergy + amount);
+      // Update targets instead of directly modifying values (smoother)
+      interactionEnergyTarget = Math.min(1.6, interactionEnergyTarget + amount);
       if (dirBias !== 0){
-      // nudge the palette phase direction a little left/right
-      impulseDir = Math.max(-1, Math.min(1, impulseDir + Math.sign(dirBias) * 0.6));
+      // Nudge the palette phase direction smoothly, with rate limiting
+      const change = Math.sign(dirBias) * Math.min(IMPULSE_MAX_CHANGE, Math.abs(dirBias) * 0.3);
+      impulseDirTarget = Math.max(-1, Math.min(1, impulseDirTarget + change));
       }
     }
 
