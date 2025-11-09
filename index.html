@@ -550,6 +550,15 @@
       }
 
       function setup(){
+        // WebGL feature detection
+        if (!window.WebGLRenderingContext) {
+          const errorMsg = document.createElement('div');
+          errorMsg.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(0,0,0,0.9);color:#ff4444;padding:20px;border-radius:10px;font-family:system-ui;z-index:10000;max-width:80%;text-align:center;';
+          errorMsg.innerHTML = '<h2 style="margin:0 0 10px 0;">WebGL Not Supported</h2><p>Your browser does not support WebGL, which is required for this visualization.</p><p style="font-size:0.9em;color:#aaa;margin-top:10px;">Please try a modern browser like Chrome, Firefox, or Edge.</p>';
+          document.body.appendChild(errorMsg);
+          return;
+        }
+        
         pixelDensity(1);
         createCanvas(windowWidth, windowHeight, WEBGL);
         noStroke();
@@ -758,6 +767,7 @@
         if (heart.y < -halfYH) { heart.y = -halfYH; heart.vy = Math.abs(heart.vy) * 0.2; }
         if (heart.y >  halfYH) { heart.y =  halfYH; heart.vy = -Math.abs(heart.vy) * 0.2; }
 
+        // ==== Physics: Metaball/Heart System ====
         // ---- Blob physics ----
         const dampB = Math.pow(BLOB_DAMP_PER_SEC, dt);
         let touchingBlob = false;
@@ -870,6 +880,7 @@
         }
 
         // ===== Bubbles: spawn / update / interact / merge / pop =====
+        // ==== Physics: Bubble System ====
         bubbleTimer += dt;
         while (bubbleTimer >= BUBBLE_SPAWN_EVERY) {
           spawnBubble();
@@ -879,12 +890,19 @@
         const halfXScene = (width/height)*0.5, halfYScene = 0.5;
 
         // Pairwise attraction + collision resolution
+        // Performance: Early exit optimization - skip pairs that are clearly too far apart
+        const MAX_INTERACTION_DIST = (BUBBLE_MAX_R * 2) * 1.2; // Max distance for any interaction
+        const MAX_INTERACTION_DIST2 = MAX_INTERACTION_DIST * MAX_INTERACTION_DIST;
+        
         for (let i = 0; i < bubbles.length; i++){
           for (let j = i+1; j < bubbles.length; j++){
             const bi = bubbles[i], bj = bubbles[j];
 
             let dx = bj.x - bi.x, dy = bj.y - bi.y;
             let d2 = dx*dx + dy*dy;
+            
+            // Early exit: skip pairs that are too far apart to interact
+            if (d2 > MAX_INTERACTION_DIST2) continue;
             const eps2 = BUBBLE_SOFTEN * BUBBLE_SOFTEN;
             if (d2 < 1e-9){ dx = (Math.random()-0.5)*1e-3; dy = (Math.random()-0.5)*1e-3; d2 = dx*dx + dy*dy; }
             const d  = Math.sqrt(d2);
@@ -930,6 +948,7 @@
             if (d < sumR){
               const overlap = sumR - d;
               
+              // ASSERTION: Merge must happen before corrections (critical invariant)
               // Merge condition check FIRST (before any corrections)
               if (overlap > MERGE_OVERLAP_FRAC * minR && Math.abs(vn) < MERGE_VREL_MAX){
                 mergePair(i, j);
@@ -962,6 +981,7 @@
                 const corr1 = (overlap * m2 / totalMass);  // lighter bubble (smaller mass) gets larger correction
                 const corr2 = (overlap * m1 / totalMass);
                 
+                // ASSERTION: Per-frame correction must be capped (prevents teleport bug)
                 // Clamp correction to prevent huge displacements
                 const maxCorr = PEN_CORR_MAX_FRAC * minR;
                 const corr1Clamped = Math.min(corr1, maxCorr);
@@ -986,12 +1006,16 @@
         }
 
         // Per-bubble forces, cursor, waves, rise, borders, lifetime
+        // Performance: Cache bubbleSizeNorm() result to avoid redundant calculations
         for (let i = bubbles.length - 1; i >= 0; i--){
           const b = bubbles[i];
           b.life += dt;
 
-          // Target rise speed based on size
+          // Cache size normalization (used multiple times)
           const sizeNorm = bubbleSizeNorm(b.r);
+          b._cachedSizeNorm = sizeNorm; // Cache for use in terminal velocity calculation
+          
+          // Target rise speed based on size
           const riseTarget = BUBBLE_RISE_BASE + BUBBLE_RISE_SCALE * sizeNorm;
 
           // Sideways wobble (small)
@@ -1053,13 +1077,14 @@
           // Rise toward target (vy chases riseTarget smoothly)
           b.vy += (riseTarget - b.vy) * Math.min(1, BUBBLE_RISE_LERP * dt);
 
-          // Terminal velocity caps
-          const sz = bubbleSizeNorm(b.r);
+          // Terminal velocity caps (use cached sizeNorm if available)
+          const sz = b._cachedSizeNorm !== undefined ? b._cachedSizeNorm : bubbleSizeNorm(b.r);
           const vxMax = BUBBLE_VX_MAX_BASE + BUBBLE_VX_MAX_SCALE * sz;
           const vyCap = BUBBLE_VY_TERM_MIN + (BUBBLE_VY_TERM_MAX - BUBBLE_VY_TERM_MIN) * sz;
           if (Math.abs(b.vx) > vxMax) b.vx = Math.sign(b.vx) * vxMax;
           if (b.vy > vyCap) b.vy = vyCap;
           
+          // ASSERTION: Downward velocity must be clamped (prevents teleport to bottom bug)
           // Safety cap on downward velocity (prevents teleport to bottom)
           if (b.vy < -BUBBLE_VY_DOWN_MAX) b.vy = -BUBBLE_VY_DOWN_MAX;
 
@@ -1077,6 +1102,9 @@
           // Integrate
           b.x += b.vx * dt;
           b.y += b.vy * dt;
+          
+          // Clean up cached property (memory management)
+          delete b._cachedSizeNorm;
           
           // Validate after integration
           b.x = validatePhysicsValue(b.x, 0, `bubble[${i}].x (post-integrate)`);
@@ -1100,6 +1128,7 @@
           b.stretch = Math.min(BUBBLE_STRETCH_MAX, BUBBLE_STRETCH_VEL * sp);
         }
 
+        // ==== Rendering: Color & Palette ====
         // --- Palette phase update ---
         const dirNoise = (noise(t*0.05 + seeds.rot*4) - 0.5);
         const dir = Math.max(-1, Math.min(1, dirNoise*0.8 + impulseDir*0.8));
@@ -1143,6 +1172,7 @@
           return;
         }
         
+        // ==== Rendering: Shader Setup ====
         shader(shaderProg);
         
         // Validate and set uniforms with bounds checking
@@ -1262,7 +1292,16 @@
 
       // ===== interactions =====
       function mouseWheel(event){
-        const dy = (typeof event.deltaY === 'number') ? event.deltaY : event.delta;
+        // Cross-browser wheel event handling
+        let dy = 0;
+        if (typeof event.deltaY === 'number') {
+          dy = event.deltaY;
+        } else if (typeof event.delta === 'number') {
+          dy = event.delta;
+        } else if (event.wheelDelta) {
+          dy = -event.wheelDelta / 120; // Legacy IE/WebKit
+        }
+        
         const dir = dy < 0 ? 1 : -1;
         if (event.altKey) satMulTarget = clamp(satMulTarget + dir * STEP_S, S_MIN, S_MAX);
         else              briMulTarget = clamp(briMulTarget + dir * STEP_B, B_MIN, B_MAX);
@@ -1286,7 +1325,13 @@
         dragPath.length = 0;
         lastDragWaveTime = t;
         
-        const tx = touches[0]?.x ?? mouseX, ty = touches[0]?.y ?? mouseY;
+        // Cross-browser touch coordinate handling
+        let tx = mouseX, ty = mouseY;
+        if (touches && touches.length > 0) {
+          tx = touches[0].x ?? (touches[0].clientX ?? mouseX);
+          ty = touches[0].y ?? (touches[0].clientY ?? mouseY);
+        }
+        
         spawnRipple(tx, ty, 0.6);
         flickBlob(tx, ty);
         bumpEnergy(ENERGY_CLICK_BUMP, lastMouseSceneVel.x || (Math.random()*2 - 1));
@@ -1338,9 +1383,15 @@
        * @returns {void}
        */
       function touchMoved(){
-        if (!isInteracting || touches.length === 0) return;
-        const tx = touches[0].x ?? mouseX;
-        const ty = touches[0].y ?? mouseY;
+        if (!isInteracting) return;
+        
+        // Cross-browser touch coordinate handling
+        let tx = mouseX, ty = mouseY;
+        if (touches && touches.length > 0) {
+          tx = touches[0].x ?? (touches[0].clientX ?? mouseX);
+          ty = touches[0].y ?? (touches[0].clientY ?? mouseY);
+        }
+        
         handleDragStreak(tx, ty);
         return false;
       }
