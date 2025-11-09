@@ -1,0 +1,1348 @@
+
+<!doctype html>
+<!--
+  Lava-Lamp Gradient with Organic Heart and Bubbles
+  Requires: p5.js 1.9.x or later
+  WebGL support required
+-->
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Lava-Lamp Gradient — Palette + Organic Heart + Realistic Ripples (fixed)</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <style>
+      html,body { margin:0; padding:0; height:100%; background:#000; }
+      canvas { display:block; }
+      #hud {
+        position: fixed; left:12px; bottom:12px; padding:8px 10px;
+        background: rgba(0,0,0,.45); color:#fff; font:12px/1.2 system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+        border-radius:10px; user-select:none; pointer-events:none; letter-spacing:.2px;
+        opacity:0; transition:opacity .25s ease; white-space:nowrap;
+      }
+      #hud b { font-weight:700 }
+    </style>
+    <script src="dist/p5.min.js"></script>
+
+    <!-- Vertex shader -->
+    <script id="vertShader" type="x-shader/x-vertex">
+      precision mediump float;
+      attribute vec3 aPosition;
+      uniform mat4 uModelViewMatrix;
+      uniform mat4 uProjectionMatrix;
+      void main() {
+        gl_Position = uProjectionMatrix * uModelViewMatrix * vec4(aPosition, 1.0);
+      }
+    </script>
+
+    <!-- Fragment shader -->
+<script id="fragShader" type="x-shader/x-fragment">
+  precision mediump float;
+
+  // ===== uniforms from JS =====
+  uniform vec2  u_resolution;
+  uniform float u_time;
+  uniform float u_angle;
+  uniform vec3  u_colorA;
+  uniform vec3  u_colorB;
+  uniform vec3  u_colorC;     // heart color
+  uniform vec2  u_mouse;      // smoothed mouse dir (-1..1)
+  uniform float u_mspeed;     // smoothed mouse speed (0..1)
+  uniform vec2  u_heart;      // center offset from clicks (scene space)
+
+  // Ripples
+  const int MAX_RIPPLES = 8;
+  uniform float u_rippleCount;
+  uniform vec3  u_ripples[MAX_RIPPLES];   // x, y, t0
+  uniform float u_rippleAmp[MAX_RIPPLES];
+  uniform vec3  u_rippleCol[MAX_RIPPLES]; // sampled background color at click
+
+  // Metaballs (driven from JS — enables pointer collision)
+  const int MAX_BLOBS = 8;                // must match/ exceed JS BLOB_COUNT
+  uniform float u_blobCount;              // float for easy compare
+  uniform vec2  u_blobPos[MAX_BLOBS];
+  uniform float u_blobRad[MAX_BLOBS];
+
+  // Wave params as uniforms (JS/GL parity)
+  uniform float u_waveSpeed;
+  uniform float u_waveSigma;
+  uniform float u_waveFreq;
+  uniform float u_waveDecay;
+  uniform float u_waveAtten;
+
+  // Touch marks (local color edits on the blob)
+  const int MAX_TOUCH = 8;
+  uniform float u_touchCount;
+  uniform vec3  u_touchPosT[MAX_TOUCH]; // x, y, t0
+  uniform vec3  u_touchCol[MAX_TOUCH];  // target tint color
+
+  // Cursor→wave interaction
+  uniform vec2  u_cursorPos;   // scene-space cursor
+  uniform vec2  u_cursorVel;   // scene-space cursor velocity (units/sec)
+  uniform float u_interact;    // 1.0 when ripples exist, else 0.0
+
+  // ===== bubbles =====
+  const int MAX_BUBBLES = 24;
+  uniform float u_bubCount;
+  uniform vec4  u_bubbles[MAX_BUBBLES]; // (x, y, r, stretch)
+  uniform float u_bubPop[MAX_BUBBLES];  // popAge in seconds (0 → not popping)
+
+  // ===== helpers =====
+  float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }
+  float noise(vec2 p){
+    vec2 i=floor(p), f=fract(p);
+    float a=hash(i);
+    float b=hash(i+vec2(1.0,0.0));
+    float c=hash(i+vec2(0.0,1.0));
+    float d=hash(i+vec2(1.0,1.0));
+    vec2 u=f*f*(3.0-2.0*f);
+    return mix(a,b,u.x) + (c-a)*u.y*(1.0-u.x) + (d-b)*u.x*u.y;
+  }
+  float fbm(vec2 p){
+    float v=0.0, amp=0.5;
+    for(int i=0;i<4;i++){ v+=amp*noise(p); p*=2.02; amp*=0.5; }
+    return v;
+  }
+
+  void main() {
+    // Screen → scene coords (-0.5..+0.5), GL bottom-left origin
+    vec2 uv = gl_FragCoord.xy / u_resolution;
+    vec2 p  = uv - 0.5;
+    p.x *= u_resolution.x / u_resolution.y;
+
+    // ---------- CLICK RIPPLES ----------
+    float WAVE_SPEED   = u_waveSpeed;
+    float WAVE_SIGMA   = u_waveSigma;
+    float WAVE_FREQ    = u_waveFreq;
+    float WAVE_DECAY   = u_waveDecay;
+    float WAVE_ATTEN   = u_waveAtten;
+
+    float RIPPLE_DISP  = 0.012;
+    float ATTR_RADIUS  = 0.20;
+    float ATTR_GAIN    = 0.30;
+    float COLOR_GAIN   = 0.20;
+
+    vec2  disp = vec2(0.0);
+    vec2 cursor = u_cursorPos;
+    float CURSOR_SIG = 0.14;
+    float cm = exp( - dot(p - cursor, p - cursor) / (2.0 * CURSOR_SIG * CURSOR_SIG) );
+
+    float attractSum = 0.0;
+    vec3  ringOverlay = vec3(0.0);
+
+    for (int i = 0; i < MAX_RIPPLES; i++) {
+      float active = step(float(i), u_rippleCount - 0.5);
+      float age    = (u_time - u_ripples[i].z);
+      float alive  = active * step(0.0, age);
+      if (alive < 0.5) continue;
+
+      vec2  d    = p - u_ripples[i].xy;
+      float dist = length(d) + 1e-6;
+      vec2  nd   = d / dist;
+
+      float phaseDist = dist - WAVE_SPEED * age;
+      float envelope  = exp( - (phaseDist*phaseDist) / (2.0 * WAVE_SIGMA * WAVE_SIGMA) ) * exp(-WAVE_DECAY * age);
+      float carrier   = cos(6.2831853 * WAVE_FREQ * phaseDist);
+
+      // Cursor hover → ring deformation
+      vec2  tdir  = vec2(-nd.y, nd.x);
+      float crest = smoothstep(0.25, 1.0, abs(carrier));
+      float envG  = smoothstep(0.05, 0.6, envelope);
+      float hover = cm * envG;
+
+      float dN = dot(d, nd);
+      float dT = dot(d, tdir);
+      float sN = 1.0 - 0.45 * hover * crest;
+      float sT = 1.0 + 0.85 * hover * crest;
+      float distDef = length(vec2(dN * sN, dT * sT));
+
+      float phaseDist2 = distDef - WAVE_SPEED * age;
+      float envelope2  = exp( - (phaseDist2*phaseDist2) / (2.0 * WAVE_SIGMA * WAVE_SIGMA) ) * exp(-WAVE_DECAY * age);
+      float carrier2   = cos(6.2831853 * WAVE_FREQ * phaseDist2);
+
+      float att2       = envelope2 / sqrt(1.0 + WAVE_ATTEN * distDef);
+      float damp       = 1.0 - 0.35 * hover * crest;
+      disp += nd * (att2 * carrier2 * damp) * RIPPLE_DISP * u_rippleAmp[i];
+
+      float attract = exp(- (dist*dist) / (2.0 * ATTR_RADIUS * ATTR_RADIUS));
+      attractSum += ATTR_GAIN * attract * u_rippleAmp[i] * envelope2;
+
+      vec3 baseCol = u_rippleCol[i];
+      vec3 target  = (carrier2 >= 0.0) ? u_colorA : u_colorB;
+      float mixAmt = min(abs(carrier2), 1.0);
+      vec3 tint    = mix(baseCol, target, mixAmt);
+
+      float gain = COLOR_GAIN * envelope2 * u_rippleAmp[i];
+      ringOverlay += (tint - baseCol) * gain;
+    }
+
+    vec2 p2 = p + disp;
+
+    // ---------- HEART (metaballs) ----------
+    float F = 0.0;
+    for (int i = 0; i < MAX_BLOBS; i++) {
+      float active = step(float(i), u_blobCount - 0.5);
+      vec2  c = u_blobPos[i];
+      float r = u_blobRad[i];
+      vec2  q = p2 - c;
+      float g = exp(-(dot(q,q)) / (2.0 * r * r));
+      F += g * active;
+    }
+
+    float iso = 0.85;
+    float wC_meta = smoothstep(iso*0.70, iso, F);
+
+    vec2 center = u_mouse * 0.06 * u_mspeed + u_heart;
+    float baseG = exp(- dot(p2 - center, p2 - center) / (2.0 * 0.18 * 0.18));
+    wC_meta = max(wC_meta, baseG * 0.25);
+
+    // ---------- BASE GRADIENT ----------
+    vec2 axis = vec2(cos(u_angle), sin(u_angle));
+    float ramp = smoothstep(-0.7, 0.7, dot(p2, axis));
+    float wA0 = 1.0 - ramp;
+    float wB0 = ramp;
+
+    // ---------- HEART COLOR tint ----------
+    vec2 heartCenter = u_mouse * 0.06 * u_mspeed + u_heart;
+    float tHeart = smoothstep(-0.6, 0.6, dot(p2 - heartCenter, axis));
+    vec3 cLow  = mix(u_colorC, vec3(0.0), 0.12);
+    vec3 cHigh = mix(u_colorC, vec3(1.0), 0.10);
+    vec3 colCGradient = mix(cLow, cHigh, tHeart);
+
+    // Touch marks
+    float TOUCH_SIGMA = 0.22;
+    float TOUCH_TAU   = 3.0;
+    vec3 touchDelta = vec3(0.0);
+    for (int i = 0; i < MAX_TOUCH; i++) {
+      float active = step(float(i), u_touchCount - 0.5);
+      float age    = (u_time - u_touchPosT[i].z);
+      float alive  = active * step(0.0, age);
+      vec2  d      = p2 - u_touchPosT[i].xy;
+      float w      = alive * exp(-dot(d,d) / (2.0 * TOUCH_SIGMA * TOUCH_SIGMA)) * exp(-age / TOUCH_TAU);
+      touchDelta  += (u_touchCol[i] - u_colorC) * w;
+    }
+    vec3 colCGradient2 = clamp(colCGradient + touchDelta * wC_meta * 0.6, 0.0, 1.0);
+
+    float C_GAIN = 0.55;
+    float wC_base = clamp(C_GAIN * wC_meta + attractSum, 0.0, 0.90);
+
+    float wC = wC_base;
+    float wA = (1.0 - wC_base) * wA0;
+    float wB = (1.0 - wC_base) * wB0;
+
+    float W = max(wA + wB + wC, 1e-5);
+    wA /= W; wB /= W; wC /= W;
+
+    vec3 col = u_colorA * wA + u_colorB * wB + colCGradient2 * wC;
+
+    col = clamp(col + ringOverlay, 0.0, 1.0);
+
+    // ===== BUBBLES shading =====
+    vec3 bubAdd = vec3(0.0);
+    for (int i = 0; i < MAX_BUBBLES; i++) {
+      float active = step(float(i), u_bubCount - 0.5);
+      vec4  bub    = u_bubbles[i];              // x,y,r,stretch
+      float popAge = u_bubPop[i];               // seconds (0 → not popping)
+      vec2  db     = p2 - bub.xy;
+      float r      = bub.z;
+
+      float elong = clamp(bub.w, 0.0, 0.65);
+      vec2 scale = vec2(1.0 + 0.30*elong, 1.0 - 0.40*elong);
+      vec2 dbe = vec2(db.x/scale.x, db.y/scale.y);
+      float dist = length(dbe);
+
+      float t0   = clamp(1.0 - dist / r, 0.0, 1.0);
+      float body = t0 * t0;
+
+      float sigR = max(0.012, r * 0.12);
+      float rim  = exp(-(dist - r*0.88)*(dist - r*0.88) / (2.0 * sigR * sigR));
+
+      float popMask = 1.0;
+      float ring = 0.0;
+      if (popAge > 0.0) {
+        popMask = clamp(1.0 - popAge / 0.10, 0.0, 1.0);
+        float pr = r*0.90 + popAge * (0.45 + 0.15*r);
+        float pw = max(0.015, r*0.10);
+        float dist0 = length(db);
+        ring = exp(- (dist0 - pr)*(dist0 - pr) / (2.0 * pw * pw)) * exp(-3.5 * popAge);
+      }
+
+      vec3 bodyLift = (vec3(1.0) - col) * (0.06 * body * popMask);
+      vec3 rimLift  = vec3(1.0) * (0.16 * rim * popMask);
+      vec3 popLift  = vec3(1.0) * (0.35 * ring);
+
+      bubAdd += active * (bodyLift + rimLift + popLift);
+    }
+    col = clamp(col + bubAdd, 0.0, 1.0);
+
+    float dither = (hash(gl_FragCoord.xy + u_time) - 0.5) / 255.0;
+    gl_FragColor = vec4(clamp(col + dither, 0.0, 1.0), 1.0);
+  }
+</script>
+
+  </head>
+
+  <body>
+    <div id="hud" aria-live="polite"></div>
+
+    <script>
+      // =======================
+      // COORDINATE SYSTEMS
+      // =======================
+      // Shader: gl_FragCoord origin = bottom-left. We map to scene space by:
+      //   - Normalize to [0,1], subtract 0.5, scale x by aspect
+      //   - Positive p.y is UP in scene space
+      // JS scene: sMouseX = (mouseX/width - 0.5) * aspect, sMouseY = 0.5 - mouseY/height
+      //   - Positive sMouseY is UP (matches shader)
+      // Result: Physics (JS) and shading (GLSL) share the same scene-space orientation
+      // Scene space: x ∈ [-aspect/2, +aspect/2], y ∈ [-0.5, +0.5], origin at center
+      //
+      // =======================
+      // 🎨 PICK YOUR 3 COLORS:
+      const PALETTE = {
+        A: '1133FF',
+        B: 'FF3311',
+        C: '880088', // centre colour
+      };
+      const HUE_JITTER_DEG = 24;
+      const SAT_JITTER     = 0.12;
+      const VAL_JITTER     = 0.10;
+
+      // 🎨 COLOR-TRIANGLE PALETTES
+      const PALETTES = [
+        { A:'1133FF', B:'FF3311', C:'880088' },
+        { A:'FF1133', B:'11FF33', C:'888800' },
+        { A:'33FF11', B:'3311FF', C:'008888' }
+      ];
+
+      // Motion & easing
+      const SPEED_ROT = 0.05, SPEED_COLOR = 0.03;
+      const EASE_ROT  = 0.02, EASE_HUE    = 0.02;
+
+      // Scroll dimmer
+      const EASE_SV = 0.08;
+      let EASE_HUE_DT = EASE_HUE, EASE_SV_DT = EASE_SV;
+      const B_MIN = 0.10, B_MAX = 1.00;
+      const S_MIN = 0.00, S_MAX = 1.50;
+      const STEP_B = 0.08, STEP_S = 0.08;
+      const HUD_VIS_MS = 1200;
+
+      // Mouse influence
+      const MOUSE_WEIGHT_NOISE = 0.25;
+      const MOUSE_SMOOTH = 0.05;
+      const MAX_MOUSE_PX = 20;
+
+      // Ripples
+      const MAX_RIPPLES = 8;
+      const MAX_TOUCH  = 8;  // for local color tint marks
+
+      // ===== Bubbles (tuning) =====
+      const MAX_BUBBLES = 24;
+      const BUBBLE_SPAWN_EVERY = 0.75;
+
+      const BUBBLE_MIN_R = 0.010, BUBBLE_MAX_R = 0.035;
+      const BUBBLE_RIPPLE_MIN = 0.08, BUBBLE_RIPPLE_MAX = 0.28;
+
+      // Bigger bubble rises faster (buoyancy-ish)
+      const BUBBLE_RISE_BASE = 0.06;        // units/sec
+      const BUBBLE_RISE_SCALE = 0.14;       // + this * sizeNorm
+      const BUBBLE_RISE_LERP = 2.5;         // how fast vy chases target rise
+
+      // Random sideways wobble
+      const BUBBLE_NOISE = 0.08;
+
+      // Pop animation
+      const BUBBLE_POP_TIME = 0.35;
+
+      // squash & stretch (visual only)
+      const BUBBLE_STRETCH_MAX  = 0.35;
+      const BUBBLE_STRETCH_VEL  = 1.6;
+
+      // Cursor ↔ bubbles (softer, shorter-range)
+      const CURSOR_BUBBLE_SIGMA = 0.08;   // was 0.12
+      const CURSOR_BUBBLE_REPULSE = 0.02; // was 0.55
+      const CURSOR_BUBBLE_DRAG = 0.55;    // was 0.90
+      const CURSOR_POKE_GAIN = 0.35;      // was 0.45
+      const CURSOR_POKE_RADIUS = 0.9;
+
+      // Hover-to-pop
+      const HOVER_POP_TIME   = 0.10;  // seconds hovering inside bubble to pop
+      const HOVER_POP_RADIUS = 0.85;  // fraction of radius considered "inside"
+
+      // Wave → bubble push
+      const WAVE_PUSH_GAIN = 0.10;
+      const WAVE_HIT_GAIN  = 0.15;
+      const WAVE_HIT_TAU   = 0.8;
+      const WAVE_POP_THRESHOLD = 5.0;
+
+      // Bubble–bubble attraction
+      const BUBBLE_G = 0.20;
+      const BUBBLE_SOFTEN = 0.02;
+      const BUBBLE_ADH_GAIN = 0.65;
+
+      // Collision + merge
+      const BUBBLE_RESTITUTION = 0.00;
+      const MERGE_OVERLAP_FRAC = 0.10;
+      const MERGE_VREL_MAX     = 0.35;
+      const MERGE_RIPPLE_BASE  = 0.09;
+      const MERGE_RIPPLE_SCALE = 0.1;
+      const BUBBLE_TFRIC = 0.50;              // tangential friction during contact
+      const PEN_CORR_MAX_FRAC = 0.15;         // max positional correction per frame (fraction of smaller radius)
+      const MERGE_ZONE_OVERLAP = 0.05;        // when overlap exceeds this fraction, disable corrections (merge zone) - more lenient
+      const MERGE_ZONE_VREL = 0.65;           // when relative velocity below this, disable corrections (merge zone) - more lenient
+
+      // Terminal velocity
+      const BUBBLE_VX_MAX_BASE   = 0.18;
+      const BUBBLE_VX_MAX_SCALE  = 0.14;
+      const BUBBLE_VY_TERM_MIN   = 0.12;
+      const BUBBLE_VY_TERM_MAX   = 0.42;
+      const BUBBLE_VY_DOWN_MAX   = 0.08;     // safety cap on downward velocity (prevents teleport to bottom)
+
+      // bubbles: {x,y,r, vx,vy, rise, seed, life, popAge, hitE, stretch, hoverT}
+      const bubbles = [];
+      let bubbleTimer = 0;
+
+      // Metaballs (JS-driven physics)
+      const BLOB_COUNT = 5;
+      const BLOB_ORBIT_K = 6.0;
+      const BLOB_NOISE_PUSH = 0.35;         // softer
+      const BLOB_DAMP_PER_SEC = 0.88;       // calmer
+      const MOUSE_BLOB_PUSH = 0.6;          // softer
+      const CONTACT_RADIUS_MULT = 0.98;     // tighter
+      const CURSOR_RADIUS = 0.03;           // smaller hit disk
+      const SCENE_SMOOTH  = 0.15;
+      const BORDER_MARGIN = 0.015;
+      const HEART_BOUND_MARGIN = 0.42;
+      const CONTACT_POS_CORR = 0.08;        // gentler
+      const CONTACT_PRESSURE = 0.9;         // gentler
+      const MAX_BLOB_SPEED = 0.45;          // slower
+      const MAX_HEART_SPEED = 0.75;
+      const BLOB_CLICK_FLICK = 0.85;
+      const CLICK_FLICK_RADIAL = 0.6;
+
+      // Body-level rejection against cursor (metaball union)
+      const BODY_REJECT_ISO  = 0.85;  // trigger less often (was 0.70)
+      const BODY_REJECT_GAIN = 0.25;  // gentler (was 0.90)
+      const BODY_REJECT_MAX  = 0.80;  // clamp smaller (was 1.20)
+
+      // Wave params mirrored from shader for heart coupling
+      const WAVE_JS = { SPEED: 0.65, SIGMA: 0.12, FREQ: 7.0, DECAY: 0.45, ATTEN: 3.0, HEART_COUPLE: 0.18 };
+      const TAU = Math.PI * 2;
+
+      const blobs = Array.from({length: BLOB_COUNT}, (_, i) => ({
+        x: 0, y: 0, vx: 0, vy: 0,
+        r: 0.22 + 0.03 * Math.sin(i * 6.28318 / BLOB_COUNT),
+        ang: i * (Math.PI * 2 / BLOB_COUNT),
+        rate: 0.6 + 0.25 * Math.random(),
+        orbit: 0.14 + 0.04 * Math.random(),
+        seed: Math.random() * 1000
+      }));
+
+      // Heart drift
+      const HEART_SPRING = 0.9;
+      const HEART_DAMP   = 0.86;
+
+      let shaderProg, hud, hudTimer = null;
+      let t = 0, angle = 0, angleTarget = 0;
+      let hueA = 0, hueB = 0, hueC = 0;
+      let satMul = 1.00, satMulTarget = 1.00;
+      let briMul = 1.00, briMulTarget = 1.00;
+      const seeds = { rot: Math.random()*1000, A: Math.random()*1000, B: Math.random()*1000+100, C: Math.random()*1000+200 };
+      let vSmooth = { x: 0, y: 0 };
+      let lastMouseSceneVel = { x: 0, y: 0 };
+      let prevScene = { x: 0, y: 0, ok: false };
+      let sScene = { x: 0, y: 0, ok: false };
+      let heart = { x:0, y:0, vx:0, vy:0 };
+      const ripples = []; // {x, y, t, amp, col:[r,g,b]}
+      let isInteracting = false;
+
+      // --- Palette mixing state ---
+      const PAL = PALETTES.map(p => ({
+        A: rgbToHsbHex(p.A),
+        B: rgbToHsbHex(p.B),
+        C: rgbToHsbHex(p.C),
+      }));
+      let palPhase = 0;
+      const PAL_SPEED_BASE = 0.10;
+      let impulseDir = 0;
+      let interactionEnergy = 0;
+      let COLOR_SPEED_BOOST = 1;
+      const ENERGY_DECAY = 0.85;
+      const IMPULSE_DECAY = 1.25;
+      const ENERGY_MOUSE_GAIN = 0.65;
+      const ENERGY_TOUCH_GAIN = 0.40;
+      const ENERGY_CLICK_BUMP = 0.35;
+      const ENERGY_MERGE_BUMP = 0.30;
+      const ENERGY_POP_BASE = 0.20;
+
+      // Local color touch marks
+      const MAX_TOUCH_SAVE = MAX_TOUCH;
+      const touchMarks = []; // {x,y,t,col:[r,g,b]}
+      let lastTouchAdd = 0;
+      let activeTouchIdx = -1;
+
+      // Mirror shader constants for sampling C at click (approx)
+      const HEART_BASE_R = 0.28;
+      const HEART_C_GAIN = 0.55;
+
+      // Keep last computed palette RGBs for click sampling
+      let lastRgbA = [1,1,1], lastRgbB = [1,1,1], lastRgbC = [1,1,1];
+
+      const baseHSB = (function(){
+        const A = rgbToHsbHex(PALETTE.A);
+        const B = rgbToHsbHex(PALETTE.B);
+        const C = rgbToHsbHex(PALETTE.C);
+        hueA = A.h; hueB = B.h; hueC = C.h;
+        return { A, B, C };
+      })();
+
+      // ---------- Utility color/hue mixing (DECLARED EARLY to avoid "not defined") ----------
+      function hueLerpDeg(a, b, t){
+        let d = ((b - a + 540) % 360) - 180;
+        return (a + d * t + 360) % 360;
+      }
+      function hsbLerp(a, b, t){
+        return { h: hueLerpDeg(a.h, b.h, t), s: a.s*(1-t) + b.s*t, v: a.v*(1-t) + b.v*t };
+      }
+      function anchorsForPhase(phase){
+        const n = PAL.length;
+        const p = ((phase % n) + n) % n;
+        const i = Math.floor(p);
+        const j = (i + 1) % n;
+        const tt = p - i;
+        return { A: hsbLerp(PAL[i].A, PAL[j].A, tt),
+                 B: hsbLerp(PAL[i].B, PAL[j].B, tt),
+                 C: hsbLerp(PAL[i].C, PAL[j].C, tt) };
+      }
+
+      function setup(){
+        pixelDensity(1);
+        createCanvas(windowWidth, windowHeight, WEBGL);
+        noStroke();
+        hud = document.getElementById('hud');
+        
+        // Assert blob count doesn't exceed shader limit
+        if (BLOB_COUNT > 8) {
+          console.warn(`BLOB_COUNT (${BLOB_COUNT}) exceeds shader MAX_BLOBS (8). Some blobs will not render.`);
+        }
+        
+        const vertSrc = document.getElementById('vertShader').textContent.trim();
+        const fragSrc = document.getElementById('fragShader').textContent.trim();
+        try {
+          shaderProg = createShader(vertSrc, fragSrc);
+        } catch (e) {
+          console.error('Shader compilation failed:', e);
+          console.error('The page may not render correctly. Check your WebGL support and shader syntax.');
+          throw e;
+        }
+
+        // init blobs around the heart center
+        for (let i = 0; i < BLOB_COUNT; i++) {
+          blobs[i].x = heart.x + blobs[i].orbit * Math.cos(blobs[i].ang);
+          blobs[i].y = heart.y + blobs[i].orbit * Math.sin(blobs[i].ang);
+        }
+
+        // initial hues from first palette (degrees)
+        hueA = PAL[0].A.h; 
+        hueB = PAL[0].B.h; 
+        hueC = PAL[0].C.h;
+      }
+
+      function windowResized(){ resizeCanvas(windowWidth, windowHeight); }
+
+      function draw(){
+        let dt = deltaTime * 0.001;
+        if (!isFinite(dt) || dt <= 0) dt = 1/60;
+        dt = Math.min(dt, 1/30);
+        t += dt;
+
+        if (width <= 0 || height <= 0) return;
+
+        // smoothed mouse velocity (flip Y for GL space)
+        const vx = (typeof movedX === 'number') ? movedX : 0;
+        const vy = (typeof movedY === 'number') ? -movedY : 0;
+        vSmooth.x = lerp(vSmooth.x, vx, MOUSE_SMOOTH);
+        vSmooth.y = lerp(vSmooth.y, vy, MOUSE_SMOOTH);
+        const speedPx = Math.min(Math.hypot(vSmooth.x, vSmooth.y), MAX_MOUSE_PX);
+        const ms = MAX_MOUSE_PX ? (speedPx / MAX_MOUSE_PX) : 0;
+
+        // --- Interaction energy: decay + inputs ---
+        interactionEnergy = Math.max(0, interactionEnergy - ENERGY_DECAY * dt);
+        interactionEnergy += ms * ENERGY_MOUSE_GAIN * dt;
+        impulseDir -= impulseDir * IMPULSE_DECAY * dt;
+
+        const unit = speedPx > 0.0001 ? { x: vSmooth.x / speedPx, y: vSmooth.y / speedPx } : { x: 0, y: 0 };
+        const biasX = unit.x * ms * MOUSE_WEIGHT_NOISE;
+        const biasY = unit.y * ms * MOUSE_WEIGHT_NOISE;
+
+        // mouse in scene space (for blob contact)
+        const sMouseX = (mouseX / width - 0.5) * (width / height);
+        const sMouseY = (0.5 - mouseY / height);
+        const vMouseSceneX = vSmooth.x / height;
+        const vMouseSceneY = vSmooth.y / height;
+        lastMouseSceneVel.x = vMouseSceneX;
+        lastMouseSceneVel.y = vMouseSceneY;
+
+        // Smooth scene-space pointer
+        if (!sScene.ok){ sScene.x = sMouseX; sScene.y = sMouseY; sScene.ok = true; }
+        sScene.x = lerp(sScene.x, sMouseX, SCENE_SMOOTH);
+        sScene.y = lerp(sScene.y, sMouseY, SCENE_SMOOTH);
+
+        // Touch-friendly velocity fallback
+        if (!prevScene.ok) { prevScene.x = sScene.x; prevScene.y = sScene.y; prevScene.ok = true; }
+        const altVX = (sMouseX - prevScene.x) / Math.max(dt, 1e-6);
+        const altVY = (sMouseY - prevScene.y) / Math.max(dt, 1e-6);
+        const sceneSpeed = Math.hypot(lastMouseSceneVel.x, lastMouseSceneVel.y);
+        const altSpeed = Math.hypot(altVX, altVY);
+        const altMax = MAX_MOUSE_PX / Math.max(height, 1);
+        if (sceneSpeed < 1e-6 && altSpeed > 0) {
+          const k = Math.min(1, altMax / altSpeed);
+          lastMouseSceneVel.x = altVX * k;
+          lastMouseSceneVel.y = altVY * k;
+        }
+
+        // per-frame smoothing factors (dt-aware)
+        EASE_HUE_DT = easeDT(EASE_HUE, dt);
+        EASE_SV_DT  = easeDT(EASE_SV, dt);
+
+        // rotation wander
+        const SPEED_ROT_EFF = SPEED_ROT * (0.55 + 1.75 * Math.min(1.0, interactionEnergy));
+        angleTarget = map(
+          noise(t * SPEED_ROT_EFF + seeds.rot + (biasX + biasY) * (0.5 + 0.7*interactionEnergy)),
+          0, 1, -Math.PI, Math.PI
+        );
+        angle = lerpAngle(angle, angleTarget, easeDT(EASE_ROT, dt));
+
+        // hues wander around current anchors
+        const anchors = anchorsForPhase(palPhase);
+        updateHue('A', anchors.A, seeds.A, biasX, biasY);
+        updateHue('B', anchors.B, seeds.B, biasX, biasY);
+        updateHue('C', anchors.C, seeds.C, biasX, biasY);
+
+        // ease global multipliers
+        satMul = lerp(satMul, satMulTarget, EASE_SV_DT);
+        briMul = lerp(briMul, briMulTarget, EASE_SV_DT);
+
+        // ripple → heart coupling
+        for (let i = 0; i < ripples.length; i++) {
+          const rp = ripples[i];
+          const age = t - rp.t;
+          if (age < 0) continue;
+          const dx = heart.x - rp.x, dy = heart.y - rp.y;
+          const dist = Math.hypot(dx, dy) + 1e-6;
+          const ndx = dx / dist, ndy = dy / dist;
+          const phaseDist = dist - WAVE_JS.SPEED * age;
+          const envelope = Math.exp(-(phaseDist*phaseDist) / (2 * WAVE_JS.SIGMA * WAVE_JS.SIGMA)) * Math.exp(-WAVE_JS.DECAY * age);
+          const att = envelope / Math.sqrt(1 + WAVE_JS.ATTEN * dist);
+          const carrier = Math.cos(TAU * WAVE_JS.FREQ * phaseDist);
+          const push = att * carrier * (rp.amp ?? 1) * WAVE_JS.HEART_COUPLE * dt * 60.0;
+          heart.vx += ndx * push;
+          heart.vy += ndy * push;
+        }
+
+        // heart spring toward center
+        const damp = Math.pow(HEART_DAMP, dt);
+        heart.vx += (-HEART_SPRING * heart.x) * dt;
+        heart.vy += (-HEART_SPRING * heart.y) * dt;
+        heart.vx *= (isFinite(damp) ? damp : HEART_DAMP);
+        heart.vy *= (isFinite(damp) ? damp : HEART_DAMP);
+        { const hsp = Math.hypot(heart.vx, heart.vy); if (hsp > MAX_HEART_SPEED) { const k = MAX_HEART_SPEED / hsp; heart.vx *= k; heart.vy *= k; } }
+        heart.x  += heart.vx * dt;
+        heart.y  += heart.vy * dt;
+
+        // Constrain heart center
+        const halfXH = Math.max(0.05, (width/height)*0.5 - HEART_BOUND_MARGIN);
+        const halfYH = Math.max(0.05, 0.5 - HEART_BOUND_MARGIN);
+        if (heart.x < -halfXH) { heart.x = -halfXH; heart.vx = Math.abs(heart.vx) * 0.2; }
+        if (heart.x >  halfXH) { heart.x =  halfXH; heart.vx = -Math.abs(heart.vx) * 0.2; }
+        if (heart.y < -halfYH) { heart.y = -halfYH; heart.vy = Math.abs(heart.vy) * 0.2; }
+        if (heart.y >  halfYH) { heart.y =  halfYH; heart.vy = -Math.abs(heart.vy) * 0.2; }
+
+        // ---- Blob physics ----
+        const dampB = Math.pow(BLOB_DAMP_PER_SEC, dt);
+        let touchingBlob = false;
+
+        // Field value at cursor
+        const gAtCursor = new Array(BLOB_COUNT);
+        let Fcursor = 0;
+        for (let i = 0; i < BLOB_COUNT; i++) {
+          const bb = blobs[i];
+          const dx = sScene.x - bb.x, dy = sScene.y - bb.y;
+          const r2 = bb.r * bb.r;
+          const gi = Math.exp(-(dx*dx + dy*dy) / (2 * r2));
+          gAtCursor[i] = gi;
+          Fcursor += gi;
+        }
+        for (let i = 0; i < BLOB_COUNT; i++) {
+          const b = blobs[i];
+          // orbit target around heart + subtle jitter
+          b.ang += b.rate * dt;
+          const jx = (noise(t*0.5 + b.seed) - 0.5) * 0.06;
+          const jy = (noise(t*0.5 + b.seed + 100.0) - 0.5) * 0.06;
+          const tx = heart.x + (b.orbit + jx*0.5) * Math.cos(b.ang);
+          const ty = heart.y + (b.orbit + jy*0.5) * Math.sin(b.ang);
+
+          const ax = (tx - b.x) * BLOB_ORBIT_K + (noise(t*0.8 + b.seed*2) - 0.5) * BLOB_NOISE_PUSH;
+          const ay = (ty - b.y) * BLOB_ORBIT_K + (noise(t*0.8 + b.seed*2 + 50.0) - 0.5) * BLOB_NOISE_PUSH;
+          b.vx += ax * dt;
+          b.vy += ay * dt;
+
+          // body rejection against cursor (metaball union)
+          if (Fcursor > BODY_REJECT_ISO) {
+            const gi = gAtCursor[i];
+            if (gi > 0.0005) {
+              const invr2 = 1.0 / (b.r * b.r);
+              let fx = (b.x - sScene.x) * invr2 * BODY_REJECT_GAIN * gi;
+              let fy = (b.y - sScene.y) * invr2 * BODY_REJECT_GAIN * gi;
+              const fmag = Math.hypot(fx, fy);
+              if (fmag > BODY_REJECT_MAX) { const k = BODY_REJECT_MAX / fmag; fx *= k; fy *= k; }
+              b.vx += fx * dt * 60.0;
+              b.vy += fy * dt * 60.0;
+            }
+          }
+
+          // mouse contact: smaller disk
+          const dxm = sScene.x - b.x, dym = sScene.y - b.y;
+          const dist = Math.hypot(dxm, dym);
+          const rContact = b.r * CONTACT_RADIUS_MULT;
+          if (dist <= rContact + CURSOR_RADIUS) {
+            touchingBlob = true;
+            const nmx = dist > 1e-6 ? dxm / dist : 0.0;
+            const nmy = dist > 1e-6 ? dym / dist : 0.0;
+            const rHit = rContact + CURSOR_RADIUS;
+            const pen = (rHit - dist);
+            b.x -= nmx * CONTACT_POS_CORR * pen;
+            b.y -= nmy * CONTACT_POS_CORR * pen;
+            const vrelx = b.vx - lastMouseSceneVel.x;
+            const vrely = b.vy - lastMouseSceneVel.y;
+            const vn = vrelx * nmx + vrely * nmy;
+            if (vn < 0) { b.vx -= vn * nmx; b.vy -= vn * nmy; }
+            b.vx += lastMouseSceneVel.x * MOUSE_BLOB_PUSH * dt * 30.0;
+            b.vy += lastMouseSceneVel.y * MOUSE_BLOB_PUSH * dt * 30.0;
+          }
+
+          if (touchingBlob) interactionEnergy += ENERGY_TOUCH_GAIN * dt;
+
+          // damping, clamp & integrate
+          b.vx *= isFinite(dampB) ? dampB : BLOB_DAMP_PER_SEC;
+          b.vy *= isFinite(dampB) ? dampB : BLOB_DAMP_PER_SEC;
+          const sp = Math.hypot(b.vx, b.vy);
+          if (sp > MAX_BLOB_SPEED) { const k = MAX_BLOB_SPEED / sp; b.vx *= k; b.vy *= k; }
+          b.x  += b.vx * dt;
+          b.y  += b.vy * dt;
+
+          // borders
+          const baseHX = (width/height)*0.5, baseHY = 0.5;
+          const halfX = baseHX + b.r * 0.5;
+          const halfY = baseHY + b.r * 0.5;
+          if (b.x < -halfX) { b.x = -halfX; if (b.vx < 0) b.vx = 0; }
+          if (b.x >  halfX) { b.x =  halfX; if (b.vx > 0) b.vx = 0; }
+          if (b.y < -halfY) { b.y = -halfY; if (b.vy < 0) b.vy = 0; }
+          if (b.y >  halfY) { b.y =  halfY; if (b.vy > 0) b.vy = 0; }
+
+          // breathing radius
+          b.r = 0.22 + 0.04 * noise(t*0.6 + b.seed*3.0);
+        }
+
+        // Add/merge a touch mark if in contact (throttled)
+        const TOUCH_COOLDOWN = 0.14;
+        if (touchingBlob) {
+          if (activeTouchIdx === -1 || (t - lastTouchAdd) > TOUCH_COOLDOWN * 1.5) {
+            activeTouchIdx = addTouchMark(sScene.x, sScene.y);
+            lastTouchAdd = t;
+          } else if (activeTouchIdx >= 0 && activeTouchIdx < touchMarks.length) {
+            const tm = touchMarks[activeTouchIdx];
+            tm.x = lerp(tm.x, sScene.x, 0.35);
+            tm.y = lerp(tm.y, sScene.y, 0.35);
+            tm.t = t;
+          }
+        } else {
+          activeTouchIdx = -1;
+        }
+        for (let i = touchMarks.length - 1; i >= 0; i--) {
+          if (t - touchMarks[i].t > 2.2) touchMarks.splice(i, 1);
+        }
+
+        // ===== Bubbles: spawn / update / interact / merge / pop =====
+        bubbleTimer += dt;
+        while (bubbleTimer >= BUBBLE_SPAWN_EVERY) {
+          spawnBubble();
+          bubbleTimer -= BUBBLE_SPAWN_EVERY;
+        }
+
+        const halfXScene = (width/height)*0.5, halfYScene = 0.5;
+
+        // Pairwise attraction + collision resolution
+        for (let i = 0; i < bubbles.length; i++){
+          for (let j = i+1; j < bubbles.length; j++){
+            const bi = bubbles[i], bj = bubbles[j];
+
+            let dx = bj.x - bi.x, dy = bj.y - bi.y;
+            let d2 = dx*dx + dy*dy;
+            const eps2 = BUBBLE_SOFTEN * BUBBLE_SOFTEN;
+            if (d2 < 1e-9){ dx = (Math.random()-0.5)*1e-3; dy = (Math.random()-0.5)*1e-3; d2 = dx*dx + dy*dy; }
+            const d  = Math.sqrt(d2);
+            const nx = dx / d, ny = dy / d;
+
+            const m1 = bMass(bi), m2 = bMass(bj);
+
+            // gravity-like attraction
+            const F  = BUBBLE_G * m1 * m2 / (d2 + eps2);
+            const ax =  F * nx / m1, ay =  F * ny / m1;
+            const bx = -F * nx / m2, by = -F * ny / m2;
+            bi.vx += ax * dt; bi.vy += ay * dt;
+            bj.vx += bx * dt; bj.vy += by * dt;
+
+            // adhesion halo when almost touching
+            const sumR = bi.r + bj.r;
+            if (d < sumR * 1.05) {
+              const closeness = Math.max(0, (sumR * 1.05 - d) / (sumR * 0.05));
+              const adh = BUBBLE_ADH_GAIN * closeness;
+              bi.vx +=  adh * nx * dt; bi.vy +=  adh * ny * dt;
+              bj.vx += -adh * nx * dt; bj.vy += -adh * ny * dt;
+            }
+
+            // Compute relative velocity (needed for merge check and corrections)
+            const rvx = bj.vx - bi.vx, rvy = bj.vy - bi.vy;
+            const vt  = rvx * (-ny) + rvy * (nx);
+            const vn  = rvx * nx     + rvy * ny;
+            
+            // Check merge zone BEFORE collision check - activate when bubbles are very close
+            // This prevents corrections from pushing apart bubbles that are about to merge
+            const minR = Math.min(bi.r, bj.r);
+            const gap = d - sumR;  // negative when overlapping, positive when separated
+            const inMergeZone = (gap < minR * 0.15 || d < sumR) && Math.abs(vn) < MERGE_ZONE_VREL;
+            
+            // collision resolution & merge test
+            if (d < sumR){
+              const overlap = sumR - d;
+              
+              // Merge condition check FIRST (before any corrections)
+              if (overlap > MERGE_OVERLAP_FRAC * minR && Math.abs(vn) < MERGE_VREL_MAX){
+                mergePair(i, j);
+                j--;  // skip remaining processing for this pair
+                continue;  // continue j-loop, skip separation
+              }
+              
+              if (!inMergeZone) {
+                // Not in merge zone: apply normal collision corrections
+                // inelastic normal: kill most inward normal speed
+                if (vn < 0){
+                  const jn = -(1 - BUBBLE_RESTITUTION) * vn;
+                  const invMassSum = 1/m1 + 1/m2;
+                  const impN = jn / (invMassSum || 1e-6);
+                  bi.vx -= (impN * nx) / m1; bi.vy -= (impN * ny) / m1;
+                  bj.vx += (impN * nx) / m2; bj.vy += (impN * ny) / m2;
+                }
+
+                // tangential friction (helps stick)
+                const jT = -BUBBLE_TFRIC * vt;
+                bi.vx -= (jT * (-ny)) / m1; bi.vy -= (jT * ( nx)) / m1;
+                bj.vx += (jT * (-ny)) / m2; bj.vy += (jT * ( nx)) / m2;
+
+                // bleed hit energy a bit on collision
+                bi.hitE *= 0.95;
+                bj.hitE *= 0.95;
+
+                // Mass-biased positional correction (lighter bubble moves more)
+                const totalMass = m1 + m2;
+                const corr1 = (overlap * m2 / totalMass);  // lighter bubble (smaller mass) gets larger correction
+                const corr2 = (overlap * m1 / totalMass);
+                
+                // Clamp correction to prevent huge displacements
+                const maxCorr = PEN_CORR_MAX_FRAC * minR;
+                const corr1Clamped = Math.min(corr1, maxCorr);
+                const corr2Clamped = Math.min(corr2, maxCorr);
+                
+                // Apply separation
+                bi.x -= nx * corr1Clamped; bi.y -= ny * corr1Clamped;
+                bj.x += nx * corr2Clamped; bj.y += ny * corr2Clamped;
+              }
+              // In merge zone: do nothing - let adhesion and gravity pull them together naturally
+            } else if (inMergeZone && d >= sumR) {
+              // Bubbles are close but not overlapping - still in merge zone, skip any corrections
+              // This allows them to approach smoothly without being pushed apart
+            }
+
+          }
+        }
+
+        // Per-bubble forces, cursor, waves, rise, borders, lifetime
+        for (let i = bubbles.length - 1; i >= 0; i--){
+          const b = bubbles[i];
+          b.life += dt;
+
+          // Target rise speed based on size
+          const sizeNorm = bubbleSizeNorm(b.r);
+          const riseTarget = BUBBLE_RISE_BASE + BUBBLE_RISE_SCALE * sizeNorm;
+
+          // Sideways wobble (small)
+          const wob = (noise(t*0.6 + b.seed) - 0.5) * BUBBLE_NOISE;
+          b.vx += wob * dt;
+
+          // Cursor repulsion + drag + hover-to-pop
+          const dx = b.x - sScene.x, dy = b.y - sScene.y;
+          const r = Math.hypot(dx, dy);
+          if (r > 1e-6){
+            const influence = Math.exp(-(r*r) / (2 * CURSOR_BUBBLE_SIGMA * CURSOR_BUBBLE_SIGMA));
+            const nx = dx / r, ny = dy / r;
+            const rep = CURSOR_BUBBLE_REPULSE * influence / Math.max(bMass(b), 0.0001);
+            b.vx += nx * rep * dt;
+            b.vy += ny * rep * dt;
+            const drag = CURSOR_BUBBLE_DRAG * influence;
+            b.vx *= (1 - Math.min(0.98, drag * dt));
+            b.vy *= (1 - Math.min(0.98, drag * dt));
+
+            // hover timer
+            if (r < b.r * HOVER_POP_RADIUS) { b.hoverT = (b.hoverT || 0) + dt; }
+            else { b.hoverT = 0; }
+            if ((b.hoverT || 0) > HOVER_POP_TIME) { popBubble(b, true); }
+            // gentle poke adds energy
+            if (r < b.r * CURSOR_POKE_RADIUS){
+              const poke = CURSOR_POKE_GAIN * (1 - r/(b.r * CURSOR_POKE_RADIUS)) * (Math.hypot(lastMouseSceneVel.x, lastMouseSceneVel.y) + 0.10);
+              b.hitE += poke * dt;
+            }
+          } else {
+            b.hoverT = 0;
+          }
+
+          // Waves push bubbles + add hit energy
+          for (let k = 0; k < ripples.length; k++){
+            const rp = ripples[k];
+            const age = t - rp.t; if (age < 0) continue;
+            const rdx = b.x - rp.x, rdy = b.y - rp.y;
+            const dist = Math.hypot(rdx, rdy) + 1e-6;
+            const phaseDist = dist - WAVE_JS.SPEED * age;
+            const env = Math.exp(-(phaseDist*phaseDist) / (2 * WAVE_JS.SIGMA * WAVE_JS.SIGMA)) * Math.exp(-WAVE_JS.DECAY * age);
+            const car = Math.cos(TAU * WAVE_JS.FREQ * phaseDist);
+            const ndx = rdx / dist, ndy = rdy / dist;
+
+            const push = WAVE_PUSH_GAIN * env * car / Math.max(bMass(b), 0.0001);
+            b.vx += ndx * push * dt * (rp.amp ?? 1);
+            b.vy += ndy * push * dt * (rp.amp ?? 1);
+
+            b.hitE += WAVE_HIT_GAIN * env * Math.abs(car) * (rp.amp ?? 1) * dt;
+          }
+
+          // Decay hit energy
+          b.hitE *= Math.exp(-dt / WAVE_HIT_TAU);
+
+          // Threshold pop
+          if (b.hitE > WAVE_POP_THRESHOLD){
+            popBubble(b, true);
+          }
+
+          // Rise toward target (vy chases riseTarget smoothly)
+          b.vy += (riseTarget - b.vy) * Math.min(1, BUBBLE_RISE_LERP * dt);
+
+          // Terminal velocity caps
+          const sz = bubbleSizeNorm(b.r);
+          const vxMax = BUBBLE_VX_MAX_BASE + BUBBLE_VX_MAX_SCALE * sz;
+          const vyCap = BUBBLE_VY_TERM_MIN + (BUBBLE_VY_TERM_MAX - BUBBLE_VY_TERM_MIN) * sz;
+          if (Math.abs(b.vx) > vxMax) b.vx = Math.sign(b.vx) * vxMax;
+          if (b.vy > vyCap) b.vy = vyCap;
+          
+          // Safety cap on downward velocity (prevents teleport to bottom)
+          if (b.vy < -BUBBLE_VY_DOWN_MAX) b.vy = -BUBBLE_VY_DOWN_MAX;
+
+          // Integrate
+          b.x += b.vx * dt;
+          b.y += b.vy * dt;
+
+          // Borders (soft clamp)
+          const margin = 0.02 + b.r;
+          if (b.x < -halfXScene + margin){ b.x = -halfXScene + margin; if (b.vx < 0) b.vx *= -0.3; }
+          if (b.x >  halfXScene - margin){ b.x =  halfXScene - margin; if (b.vx > 0) b.vx *= -0.3; }
+          if (b.y < -0.5 + margin){ b.y = -0.5 + margin; if (b.vy < 0) b.vy *= -0.3; }
+
+          // Advance pop & cull
+          if (b.popAge > 0) b.popAge += dt;
+          if (b.popAge > BUBBLE_POP_TIME || b.y > 0.5 + 0.08){ bubbles.splice(i, 1); }
+        }
+
+        // compute stretch for shader (based on speed)
+        for (let i = 0; i < bubbles.length; i++) {
+          const b = bubbles[i];
+          const sp = Math.hypot(b.vx, b.vy);
+          b.stretch = Math.min(BUBBLE_STRETCH_MAX, BUBBLE_STRETCH_VEL * sp);
+        }
+
+        // --- Palette phase update ---
+        const dirNoise = (noise(t*0.05 + seeds.rot*4) - 0.5);
+        const dir = Math.max(-1, Math.min(1, dirNoise*0.8 + impulseDir*0.8));
+        const speed = PAL_SPEED_BASE * (0.25 + 1.85 * Math.min(1.0, interactionEnergy))
+                    * (0.45 + 0.55 * Math.abs(dir));
+        palPhase += (dir >= 0 ? speed : -speed) * dt;
+        COLOR_SPEED_BOOST = 0.75 + 2.2 * Math.min(1.0, interactionEnergy);
+
+        // build colors
+        const rgbA = hsb2rgb(
+          wrap01(hueA/360),
+          clamp(anchors.A.s + jitter(anchors.A.s, seeds.A + 37, SAT_JITTER), 0, 1) * satMul,
+          clamp(anchors.A.v + jitter(anchors.A.v, seeds.A + 73, VAL_JITTER), 0, 1) * briMul
+        );
+        const rgbB = hsb2rgb(
+          wrap01(hueB/360),
+          clamp(anchors.B.s + jitter(anchors.B.s, seeds.B + 37, SAT_JITTER), 0, 1) * satMul,
+          clamp(anchors.B.v + jitter(anchors.B.v, seeds.B + 73, VAL_JITTER), 0, 1) * briMul
+        );
+        const rgbC = hsb2rgb(
+          wrap01(hueC/360),
+          clamp(anchors.C.s + jitter(anchors.C.s, seeds.C + 37, SAT_JITTER), 0, 1) * satMul,
+          clamp(anchors.C.v + jitter(anchors.C.v, seeds.C + 73, VAL_JITTER), 0, 1) * briMul
+        );
+
+        lastRgbA = rgbA; lastRgbB = rgbB; lastRgbC = rgbC;
+
+        // pack blobs for shader
+        const blobPosPacked = new Float32Array(8 * 2);
+        const blobRadPacked = new Float32Array(8);
+        const BLOB_PACK = Math.min(BLOB_COUNT, 8);
+        for (let i = 0; i < BLOB_PACK; i++) {
+          blobPosPacked[i*2+0] = blobs[i].x;
+          blobPosPacked[i*2+1] = blobs[i].y;
+          blobRadPacked[i]     = blobs[i].r;
+        }
+
+        shader(shaderProg);
+        shaderProg.setUniform('u_resolution', [width, height]);
+        shaderProg.setUniform('u_time', t);
+        shaderProg.setUniform('u_angle', angle);
+        shaderProg.setUniform('u_colorA', rgbA);
+        shaderProg.setUniform('u_colorB', rgbB);
+        shaderProg.setUniform('u_colorC', rgbC);
+        shaderProg.setUniform('u_mouse', [unit.x, unit.y]);
+        shaderProg.setUniform('u_mspeed', ms);
+        shaderProg.setUniform('u_heart', [heart.x, heart.y]);
+        shaderProg.setUniform('u_cursorPos', [sScene.x, sScene.y]);
+        shaderProg.setUniform('u_cursorVel', [lastMouseSceneVel.x, lastMouseSceneVel.y]);
+        shaderProg.setUniform('u_interact', (isInteracting && ripples.length > 0) ? 1.0 : 0.0);
+
+        // wave uniforms
+        shaderProg.setUniform('u_waveSpeed', WAVE_JS.SPEED);
+        shaderProg.setUniform('u_waveSigma', WAVE_JS.SIGMA);
+        shaderProg.setUniform('u_waveFreq',  WAVE_JS.FREQ);
+        shaderProg.setUniform('u_waveDecay', WAVE_JS.DECAY);
+        shaderProg.setUniform('u_waveAtten', WAVE_JS.ATTEN);
+
+        // metaballs uniforms
+        shaderProg.setUniform('u_blobCount', BLOB_COUNT);
+        shaderProg.setUniform('u_blobPos', blobPosPacked);
+        shaderProg.setUniform('u_blobRad', blobRadPacked);
+
+        // pack ripples
+        const count = Math.min(ripples.length, MAX_RIPPLES);
+        const ripPacked = new Float32Array(MAX_RIPPLES * 3);
+        const ampPacked = new Float32Array(MAX_RIPPLES);
+        const colPacked = new Float32Array(MAX_RIPPLES * 3);
+        for (let i = 0; i < count; i++) {
+          ripPacked[i*3 + 0] = ripples[i].x;
+          ripPacked[i*3 + 1] = ripples[i].y;
+          ripPacked[i*3 + 2] = ripples[i].t;
+          ampPacked[i]       = ripples[i].amp;
+          colPacked[i*3 + 0] = ripples[i].col[0];
+          colPacked[i*3 + 1] = ripples[i].col[1];
+          colPacked[i*3 + 2] = ripples[i].col[2];
+        }
+        shaderProg.setUniform('u_rippleCount', count);
+        shaderProg.setUniform('u_ripples', ripPacked);
+        shaderProg.setUniform('u_rippleAmp', ampPacked);
+        shaderProg.setUniform('u_rippleCol', colPacked);
+
+        // pack touch marks
+        const touchCount = Math.min(touchMarks.length, MAX_TOUCH_SAVE);
+        const touchPacked = new Float32Array(MAX_TOUCH_SAVE * 3);
+        const touchColPacked = new Float32Array(MAX_TOUCH_SAVE * 3);
+        for (let i = 0; i < touchCount; i++) {
+          touchPacked[i*3+0] = touchMarks[i].x;
+          touchPacked[i*3+1] = touchMarks[i].y;
+          touchPacked[i*3+2] = touchMarks[i].t;
+          touchColPacked[i*3+0] = touchMarks[i].col[0];
+          touchColPacked[i*3+1] = touchMarks[i].col[1];
+          touchColPacked[i*3+2] = touchMarks[i].col[2];
+        }
+        shaderProg.setUniform('u_touchCount', touchCount);
+        shaderProg.setUniform('u_touchPosT', touchPacked);
+        shaderProg.setUniform('u_touchCol', touchColPacked);
+
+        // pack bubbles for shader
+        const bubCount = Math.min(bubbles.length, MAX_BUBBLES);
+        const bubPacked = new Float32Array(MAX_BUBBLES * 4); // (x,y,r,stretch)
+        const bubPopPacked = new Float32Array(MAX_BUBBLES);  // popAge
+        for (let i = 0; i < bubCount; i++) {
+          const b = bubbles[i];
+          bubPacked[i*4 + 0] = b.x;
+          bubPacked[i*4 + 1] = b.y;
+          bubPacked[i*4 + 2] = b.r;
+          bubPacked[i*4 + 3] = b.stretch || 0;
+          bubPopPacked[i]    = b.popAge || 0;
+        }
+        shaderProg.setUniform('u_bubCount', bubCount);
+        shaderProg.setUniform('u_bubbles', bubPacked);
+        shaderProg.setUniform('u_bubPop', bubPopPacked);
+
+        rect(-width/2, -height/2, width, height);
+
+        // envelope-based ripple culling
+        const RIPPLE_EPS = 0.01;
+        for (let i = ripples.length - 1; i >= 0; i--) {
+          const age = t - ripples[i].t;
+          const upper = Math.exp(-WAVE_JS.DECAY * age) * (ripples[i].amp ?? 1);
+          if (upper < RIPPLE_EPS) ripples.splice(i, 1);
+        }
+
+        prevScene.x = sMouseX; prevScene.y = sMouseY;
+      }
+    //
+
+
+      // ===== interactions =====
+      function mouseWheel(event){
+        const dy = (typeof event.deltaY === 'number') ? event.deltaY : event.delta;
+        const dir = dy < 0 ? 1 : -1;
+        if (event.altKey) satMulTarget = clamp(satMulTarget + dir * STEP_S, S_MIN, S_MAX);
+        else              briMulTarget = clamp(briMulTarget + dir * STEP_B, B_MIN, B_MAX);
+        showHUD();
+        return false;
+      }
+      function mousePressed(){
+        isInteracting = true;
+        spawnRipple(mouseX, mouseY, 0.6);
+        flickBlob(mouseX, mouseY);
+        bumpEnergy(ENERGY_CLICK_BUMP, lastMouseSceneVel.x || (Math.random()*2 - 1));
+        return false;
+      }
+      function touchStarted(){
+        isInteracting = true;
+        const tx = touches[0]?.x ?? mouseX, ty = touches[0]?.y ?? mouseY;
+        spawnRipple(tx, ty, 0.6);
+        flickBlob(tx, ty);
+        bumpEnergy(ENERGY_CLICK_BUMP, lastMouseSceneVel.x || (Math.random()*2 - 1));
+        return false;
+      }
+      function keyPressed(){
+        if (key === '0'){ satMulTarget = 1.00; briMulTarget = 1.00; showHUD(); }
+      }
+      function mouseReleased(){ isInteracting = false; return false; }
+      function touchEnded(){ isInteracting = false; return false; }
+
+      // ===== helpers =====
+      function showHUD(){
+        if (!hud) return;
+        const satPct = Math.round(satMulTarget * 100);
+        const briPct = Math.round(briMulTarget * 100);
+        hud.textContent = `Saturation: ${satPct}% | Brightness: ${briPct}%`;
+        hud.style.opacity = '1';
+        if (hudTimer) clearTimeout(hudTimer);
+        hudTimer = setTimeout(() => { hud.style.opacity = '0'; }, HUD_VIS_MS);
+      }
+      
+      // Interaction → energy/dir bumps (keeps palette motion lively)
+      function bumpEnergy(amount = 0.2, dirBias = 0){
+      interactionEnergy = Math.min(1.6, interactionEnergy + amount);
+      if (dirBias !== 0){
+      // nudge the palette phase direction a little left/right
+      impulseDir = Math.max(-1, Math.min(1, impulseDir + Math.sign(dirBias) * 0.6));
+      }
+    }
+
+
+      function spawnRipple(px, py, amp=1.0){
+        const sx = (px / width  - 0.5) * (width / height);
+        const sy = (0.5 - py / height);
+        const col = sampleBaseColorAt(sx, sy);
+        ripples.push({ x:sx, y:sy, t:t, amp:amp, col:col });
+        if (ripples.length > MAX_RIPPLES) ripples.shift();
+      }
+      function flickBlob(px, py){
+        const sx = (px / width  - 0.5) * (width / height);
+        const sy = (0.5 - py / height);
+        let idx = -1, best = 1e9;
+        for (let i = 0; i < BLOB_COUNT; i++) {
+          const b = blobs[i];
+          const dx = sx - b.x, dy = sy - b.y;
+          const dist = Math.hypot(dx, dy);
+          const rContact = b.r * CONTACT_RADIUS_MULT;
+          if (dist <= rContact && dist < best) { idx = i; best = dist; }
+        }
+        if (idx >= 0) {
+          const b = blobs[idx];
+          const sp = Math.hypot(lastMouseSceneVel.x, lastMouseSceneVel.y);
+          if (sp > 1e-3) {
+            b.vx += lastMouseSceneVel.x * BLOB_CLICK_FLICK;
+            b.vy += lastMouseSceneVel.y * BLOB_CLICK_FLICK;
+          } else {
+            const dx2 = sx - b.x, dy2 = sy - b.y;
+            const d2  = Math.hypot(dx2, dy2) || 1e-6;
+            b.vx += (dx2 / d2) * CLICK_FLICK_RADIAL;
+            b.vy += (dy2 / d2) * CLICK_FLICK_RADIAL;
+          }
+          addTouchMark(sx, sy);
+        }
+      }
+
+      function addTouchMark(sx, sy){
+        const ax = Math.cos(angle), ay = Math.sin(angle);
+        const hx = sx - heart.x,   hy = sy - heart.y;
+        const towardsA = (hx*ax + hy*ay) < 0.0;
+        const base = lastRgbC;
+        const tgt  = towardsA ? lastRgbA : lastRgbB;
+        const tint = mix3(base, tgt, 0.30);
+        const MERGE_R2 = 0.18 * 0.18;
+        let idx = -1, best = 1e9;
+        for (let i = 0; i < touchMarks.length; i++){
+          const dx = sx - touchMarks[i].x, dy = sy - touchMarks[i].y;
+          const d2 = dx*dx + dy*dy;
+          if (d2 < MERGE_R2 && d2 < best){ idx = i; best = d2; }
+        }
+        if (idx >= 0){
+          touchMarks[idx].t = t;
+          touchMarks[idx].x = sx;
+          touchMarks[idx].y = sy;
+          touchMarks[idx].col = mix3(touchMarks[idx].col, tint, 0.3);
+          return idx;
+        } else {
+          touchMarks.push({ x:sx, y:sy, t:t, col:tint });
+          if (touchMarks.length > MAX_TOUCH_SAVE) touchMarks.shift();
+          return touchMarks.length - 1;
+        }
+      }
+
+      // Approximate background colour at a scene-space point
+      function sampleBaseColorAt(sx, sy){
+        const ax = Math.cos(angle), ay = Math.sin(angle);
+        const tproj = sx * ax + sy * ay;
+        const ramp = smoothstep(-0.7, 0.7, tproj);
+        const baseAB = mix3(lastRgbA, lastRgbB, ramp);
+        const dx = sx - heart.x, dy = sy - heart.y;
+        const r2 = dx*dx + dy*dy;
+        let wC = Math.exp(- r2 / (2.0 * HEART_BASE_R * HEART_BASE_R));
+        wC = Math.min(HEART_C_GAIN * wC, 0.90);
+        return add3(scale3(baseAB, 1 - wC), scale3(lastRgbC, wC));
+      }
+
+      // Bubbles helpers
+      function spawnBubble(){
+        const halfX = (width/height)*0.5;
+        const x = (Math.random()*2 - 1) * (halfX - 0.06);
+        const y = -0.56;
+        const r = BUBBLE_MIN_R + Math.random() * (BUBBLE_MAX_R - BUBBLE_MIN_R);
+        const sizeNorm = (r - BUBBLE_MIN_R) / (BUBBLE_MAX_R - BUBBLE_MIN_R);
+        const rise = BUBBLE_RISE_BASE + BUBBLE_RISE_SCALE * sizeNorm;
+        bubbles.push({
+          x, y, r, vx: 0, vy: 0, rise,
+          seed: Math.random()*1000, life: 0, popAge: 0, hitE: 0,
+          stretch: 0, hoverT: 0
+        });
+        if (bubbles.length > MAX_BUBBLES) bubbles.shift();
+      }
+      function bubbleRippleAmp(r){
+        const t = Math.max(0, Math.min(1, (r - BUBBLE_MIN_R) / (BUBBLE_MAX_R - BUBBLE_MIN_R)));
+        return BUBBLE_RIPPLE_MIN * (1 - t) + BUBBLE_RIPPLE_MAX * t;
+      }
+
+      function popBubble(b, spawnShock=true){
+        if (b.popAge > 0) return;
+        b.popAge = 1e-6;
+        const tSize = bubbleSizeNorm(b.r);
+        bumpEnergy(ENERGY_POP_BASE + 0.45*tSize, (Math.random()<0.5?-1:1));
+        if (spawnShock){
+          const amp = 0.15 + 1.25 * tSize;
+          ripples.push({ x:b.x, y:b.y, t:t, amp, col: sampleBaseColorAt(b.x, b.y) });
+          if (ripples.length > MAX_RIPPLES) ripples.shift();
+        }
+      }
+
+      function bMass(b){ return b.r * b.r; }
+      function clamp01(x){ return Math.max(0, Math.min(1, x)); }
+      function bubbleSizeNorm(r){ return clamp01((r - BUBBLE_MIN_R) / (BUBBLE_MAX_R - BUBBLE_MIN_R)); }
+
+      function mergePair(i, j){
+        const bi = bubbles[i], bj = bubbles[j];
+        const m1 = bMass(bi), m2 = bMass(bj), m = m1 + m2;
+        const rNew = Math.sqrt(bi.r*bi.r + bj.r*bj.r);
+        const x = (bi.x*m1 + bj.x*m2) / m;
+        const y = (bi.y*m1 + bj.y*m2) / m;
+        const vx = (bi.vx*m1 + bj.vx*m2) / m;
+        const vy = (bi.vy*m1 + bj.vy*m2) / m;
+
+        const sizeNorm = bubbleSizeNorm(rNew);
+        const rise = BUBBLE_RISE_BASE + BUBBLE_RISE_SCALE * sizeNorm;
+
+        bubbles[i] = { x, y, r: rNew, vx, vy, rise,
+          seed: Math.random()*1000, life: 0, popAge: 0, hitE: Math.max(bi.hitE, bj.hitE)*0.5, stretch: 0, hoverT: 0
+        };
+        bubbles.splice(j, 1);
+
+        const amp = MERGE_RIPPLE_BASE + MERGE_RIPPLE_SCALE * sizeNorm;
+        ripples.push({ x, y, t: t, amp, col: sampleBaseColorAt(x, y) });
+        if (ripples.length > MAX_RIPPLES) ripples.shift();
+        // Re-enabled merge energy bump (reduced gain to avoid runaway color speed)
+        bumpEnergy(0.15 + 0.25*sizeNorm, (Math.random()<0.5?-1:1));
+      }
+
+      // Color & math utils
+      function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+      function wrap01(x){ x = x % 1; return x < 0 ? x + 1 : x; }
+      function wrapHue(h){ return (h % 360 + 360) % 360; }
+      function lerpAngle(a,b,t){ const d = Math.atan2(Math.sin(b - a), Math.cos(b - a)); return a + d * t; }
+      function lerpHue(a,b,t){ const d = ((b - a + 540) % 360) - 180; return wrapHue(a + d * t); }
+      function jitter(base, seed, amt){ return (noise(t * (SPEED_COLOR * 0.6 * COLOR_SPEED_BOOST) + seed) - 0.5) * 2 * amt; }
+      function easeDT(basePerFrame, dt){ return 1 - Math.pow(1 - basePerFrame, dt * 60); }
+      function smoothstep(a,b,x){ const t = clamp((x-a)/(b-a), 0, 1); return t*t*(3-2*t); }
+
+      function updateHue(label, base, seed, biasX, biasY){
+        const nH = noise(t * (SPEED_COLOR) + seed + biasX * 0.25 + biasY * 0.2);
+        const deltaH = (nH - 0.5) * 2 * HUE_JITTER_DEG;
+        const target = wrapHue(base.h + deltaH);
+        if (label === 'A') hueA = lerpHue(hueA, target, EASE_HUE_DT);
+        if (label === 'B') hueB = lerpHue(hueB, target, EASE_HUE_DT);
+        if (label === 'C') hueC = lerpHue(hueC, target, EASE_HUE_DT);
+      }
+
+      function rgbToHsbHex(hex){
+        const {r,g,b} = hexToRgb01(hex);
+        return rgbToHsb(r,g,b);
+      }
+      function hexToRgb01(hex){
+        const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+        if (!m) return {r:1,g:1,b:1};
+        return { r: parseInt(m[1],16)/255, g: parseInt(m[2],16)/255, b: parseInt(m[3],16)/255 };
+      }
+      function rgbToHsb(r,g,b){
+        const max = Math.max(r,g,b), min = Math.min(r,g,b);
+        const d = max - min;
+        let h = 0;
+        if (d){
+          if (max === r) h = ((g - b) / d) % 6;
+          else if (max === g) h = (b - r) / d + 2;
+          else h = (r - g) / d + 4;
+          h *= 60; if (h < 0) h += 360;
+        }
+        const s = max === 0 ? 0 : d / max;
+        const v = max;
+        return { h, s, v };
+      }
+      function hsb2rgb(h,s,v){
+        h = (h % 1 + 1) % 1;
+        const i = Math.floor(h * 6);
+        const f = h * 6 - i;
+        const p = v * (1 - s);
+        const q = v * (1 - f * s);
+        const t = v * (1 - (1 - f) * s);
+        let r,g,b;
+        switch (i % 6) {
+          case 0: r=v; g=t; b=p; break;
+          case 1: r=q; g=v; b=p; break;
+          case 2: r=p; g=v; b=t; break;
+          case 3: r=p; g=q; b=v; break;
+          case 4: r=t; g=p; b=v; break;
+          case 5: r=v; g=p; b=q; break;
+        }
+        return [r,g,b];
+      }
+      function mix3(a,b,t){ return [ a[0]*(1-t)+b[0]*t, a[1]*(1-t)+b[1]*t, a[2]*(1-t)+b[2]*t ]; }
+      function add3(a,b){ return [ a[0]+b[0], a[1]+b[1], a[2]+b[2] ]; }
+      function scale3(a,s){ return [ a[0]*s, a[1]*s, a[2]*s ]; }
+    </script>
+  </body>
+</html>
