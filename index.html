@@ -334,6 +334,11 @@
       // Ripples
       const MAX_RIPPLES = 8;
       const MAX_TOUCH  = 8;  // for local color tint marks
+      const TOUCH_COOLDOWN = 0.14;            // seconds between touch mark additions
+      const TOUCH_MARK_LIFETIME = 2.2;        // seconds before touch mark expires
+      const TOUCH_MIX_FACTOR = 0.30;          // mixing factor for touch mark color tint
+      const TOUCH_MERGE_RADIUS = 0.18;        // radius for merging nearby touch marks
+      const TOUCH_LERP_SPEED = 0.35;          // lerp speed for active touch mark position
 
       // ===== Bubbles (tuning) =====
       const MAX_BUBBLES = 24;
@@ -389,6 +394,7 @@
       const PEN_CORR_MAX_FRAC = 0.15;         // max positional correction per frame (fraction of smaller radius)
       const MERGE_ZONE_OVERLAP = 0.05;        // when overlap exceeds this fraction, disable corrections (merge zone) - more lenient
       const MERGE_ZONE_VREL = 0.65;           // when relative velocity below this, disable corrections (merge zone) - more lenient
+      const MERGE_ZONE_GAP_FRAC = 0.15;       // gap threshold (fraction of smaller radius) to enter merge zone before touching
 
       // Terminal velocity
       const BUBBLE_VX_MAX_BASE   = 0.18;
@@ -473,6 +479,12 @@
       const ENERGY_CLICK_BUMP = 0.35;
       const ENERGY_MERGE_BUMP = 0.30;
       const ENERGY_POP_BASE = 0.20;
+      const ENERGY_POP_SCALE = 0.45;           // energy scale factor based on bubble size
+      const ENERGY_MERGE_BASE = 0.15;         // base energy bump on merge
+      const ENERGY_MERGE_SCALE = 0.25;        // energy scale factor based on merged bubble size
+      const MERGE_HITE_DECAY = 0.5;           // hit energy decay factor when bubbles merge
+      const POP_RIPPLE_BASE = 0.15;           // base ripple amplitude on pop
+      const POP_RIPPLE_SCALE = 1.25;          // ripple amplitude scale factor based on bubble size
 
       // Local color touch marks
       const MAX_TOUCH_SAVE = MAX_TOUCH;
@@ -531,8 +543,37 @@
           shaderProg = createShader(vertSrc, fragSrc);
         } catch (e) {
           console.error('Shader compilation failed:', e);
-          console.error('The page may not render correctly. Check your WebGL support and shader syntax.');
+          // Show user-friendly error message
+          const errorMsg = document.createElement('div');
+          errorMsg.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(0,0,0,0.9);color:#ff4444;padding:20px;border-radius:10px;font-family:system-ui;z-index:10000;max-width:80%;text-align:center;';
+          errorMsg.innerHTML = '<h2 style="margin:0 0 10px 0;">WebGL Error</h2><p>Shader compilation failed. Your browser may not support WebGL, or there was an error loading the shaders.</p><p style="font-size:0.9em;color:#aaa;margin-top:10px;">Check the browser console for details.</p>';
+          document.body.appendChild(errorMsg);
           throw e;
+        }
+        
+        // WebGL context loss handling
+        const canvas = document.querySelector('canvas');
+        if (canvas) {
+          canvas.addEventListener('webglcontextlost', (event) => {
+            event.preventDefault();
+            console.warn('WebGL context lost. Attempting to restore...');
+            const warningMsg = document.createElement('div');
+            warningMsg.style.cssText = 'position:fixed;top:20px;left:50%;transform:translateX(-50%);background:rgba(255,200,0,0.9);color:#000;padding:12px 20px;border-radius:8px;font-family:system-ui;z-index:10000;';
+            warningMsg.textContent = 'WebGL context lost. The visualization may stop working.';
+            document.body.appendChild(warningMsg);
+            setTimeout(() => warningMsg.remove(), 5000);
+          });
+          
+          canvas.addEventListener('webglcontextrestored', () => {
+            console.log('WebGL context restored. Reinitializing...');
+            // Note: p5.js should handle context restoration automatically
+            // But we may need to recreate the shader
+            try {
+              shaderProg = createShader(vertSrc, fragSrc);
+            } catch (e) {
+              console.error('Failed to recreate shader after context restore:', e);
+            }
+          });
         }
 
         // init blobs around the heart center
@@ -744,22 +785,21 @@
         }
 
         // Add/merge a touch mark if in contact (throttled)
-        const TOUCH_COOLDOWN = 0.14;
         if (touchingBlob) {
           if (activeTouchIdx === -1 || (t - lastTouchAdd) > TOUCH_COOLDOWN * 1.5) {
             activeTouchIdx = addTouchMark(sScene.x, sScene.y);
             lastTouchAdd = t;
           } else if (activeTouchIdx >= 0 && activeTouchIdx < touchMarks.length) {
             const tm = touchMarks[activeTouchIdx];
-            tm.x = lerp(tm.x, sScene.x, 0.35);
-            tm.y = lerp(tm.y, sScene.y, 0.35);
+            tm.x = lerp(tm.x, sScene.x, TOUCH_LERP_SPEED);
+            tm.y = lerp(tm.y, sScene.y, TOUCH_LERP_SPEED);
             tm.t = t;
           }
         } else {
           activeTouchIdx = -1;
         }
         for (let i = touchMarks.length - 1; i >= 0; i--) {
-          if (t - touchMarks[i].t > 2.2) touchMarks.splice(i, 1);
+          if (t - touchMarks[i].t > TOUCH_MARK_LIFETIME) touchMarks.splice(i, 1);
         }
 
         // ===== Bubbles: spawn / update / interact / merge / pop =====
@@ -810,7 +850,7 @@
             // This prevents corrections from pushing apart bubbles that are about to merge
             const minR = Math.min(bi.r, bj.r);
             const gap = d - sumR;  // negative when overlapping, positive when separated
-            const inMergeZone = (gap < minR * 0.15 || d < sumR) && Math.abs(vn) < MERGE_ZONE_VREL;
+            const inMergeZone = (gap < minR * MERGE_ZONE_GAP_FRAC || d < sumR) && Math.abs(vn) < MERGE_ZONE_VREL;
             
             // collision resolution & merge test
             if (d < sumR){
@@ -997,24 +1037,34 @@
         const blobPosPacked = new Float32Array(8 * 2);
         const blobRadPacked = new Float32Array(8);
         const BLOB_PACK = Math.min(BLOB_COUNT, 8);
-        for (let i = 0; i < BLOB_PACK; i++) {
+        for (let i = 0; i < BLOB_PACK && i < blobs.length; i++) {
           blobPosPacked[i*2+0] = blobs[i].x;
           blobPosPacked[i*2+1] = blobs[i].y;
           blobRadPacked[i]     = blobs[i].r;
         }
 
+        // Validate shader program before use
+        if (!shaderProg) {
+          console.error('Shader program not initialized');
+          return;
+        }
+        
         shader(shaderProg);
-        shaderProg.setUniform('u_resolution', [width, height]);
-        shaderProg.setUniform('u_time', t);
-        shaderProg.setUniform('u_angle', angle);
-        shaderProg.setUniform('u_colorA', rgbA);
-        shaderProg.setUniform('u_colorB', rgbB);
-        shaderProg.setUniform('u_colorC', rgbC);
-        shaderProg.setUniform('u_mouse', [unit.x, unit.y]);
-        shaderProg.setUniform('u_mspeed', ms);
-        shaderProg.setUniform('u_heart', [heart.x, heart.y]);
-        shaderProg.setUniform('u_cursorPos', [sScene.x, sScene.y]);
-        shaderProg.setUniform('u_cursorVel', [lastMouseSceneVel.x, lastMouseSceneVel.y]);
+        
+        // Validate and set uniforms with bounds checking
+        const safeWidth = Math.max(1, width || 1);
+        const safeHeight = Math.max(1, height || 1);
+        shaderProg.setUniform('u_resolution', [safeWidth, safeHeight]);
+        shaderProg.setUniform('u_time', isFinite(t) ? t : 0);
+        shaderProg.setUniform('u_angle', isFinite(angle) ? angle : 0);
+        shaderProg.setUniform('u_colorA', rgbA.map(c => clamp(c, 0, 1)));
+        shaderProg.setUniform('u_colorB', rgbB.map(c => clamp(c, 0, 1)));
+        shaderProg.setUniform('u_colorC', rgbC.map(c => clamp(c, 0, 1)));
+        shaderProg.setUniform('u_mouse', [isFinite(unit.x) ? unit.x : 0, isFinite(unit.y) ? unit.y : 0]);
+        shaderProg.setUniform('u_mspeed', clamp(ms, 0, 1));
+        shaderProg.setUniform('u_heart', [isFinite(heart.x) ? heart.x : 0, isFinite(heart.y) ? heart.y : 0]);
+        shaderProg.setUniform('u_cursorPos', [isFinite(sScene.x) ? sScene.x : 0, isFinite(sScene.y) ? sScene.y : 0]);
+        shaderProg.setUniform('u_cursorVel', [isFinite(lastMouseSceneVel.x) ? lastMouseSceneVel.x : 0, isFinite(lastMouseSceneVel.y) ? lastMouseSceneVel.y : 0]);
         shaderProg.setUniform('u_interact', (isInteracting && ripples.length > 0) ? 1.0 : 0.0);
 
         // wave uniforms
@@ -1029,52 +1079,58 @@
         shaderProg.setUniform('u_blobPos', blobPosPacked);
         shaderProg.setUniform('u_blobRad', blobRadPacked);
 
-        // pack ripples
-        const count = Math.min(ripples.length, MAX_RIPPLES);
+        // pack ripples with bounds checking
+        const count = Math.min(Math.max(0, ripples.length), MAX_RIPPLES);
         const ripPacked = new Float32Array(MAX_RIPPLES * 3);
         const ampPacked = new Float32Array(MAX_RIPPLES);
         const colPacked = new Float32Array(MAX_RIPPLES * 3);
-        for (let i = 0; i < count; i++) {
-          ripPacked[i*3 + 0] = ripples[i].x;
-          ripPacked[i*3 + 1] = ripples[i].y;
-          ripPacked[i*3 + 2] = ripples[i].t;
-          ampPacked[i]       = ripples[i].amp;
-          colPacked[i*3 + 0] = ripples[i].col[0];
-          colPacked[i*3 + 1] = ripples[i].col[1];
-          colPacked[i*3 + 2] = ripples[i].col[2];
+        for (let i = 0; i < count && i < ripples.length; i++) {
+          const r = ripples[i];
+          ripPacked[i*3 + 0] = isFinite(r.x) ? r.x : 0;
+          ripPacked[i*3 + 1] = isFinite(r.y) ? r.y : 0;
+          ripPacked[i*3 + 2] = isFinite(r.t) ? r.t : 0;
+          ampPacked[i]       = isFinite(r.amp) ? Math.max(0, r.amp) : 0;
+          if (r.col && r.col.length >= 3) {
+            colPacked[i*3 + 0] = clamp(r.col[0], 0, 1);
+            colPacked[i*3 + 1] = clamp(r.col[1], 0, 1);
+            colPacked[i*3 + 2] = clamp(r.col[2], 0, 1);
+          }
         }
         shaderProg.setUniform('u_rippleCount', count);
         shaderProg.setUniform('u_ripples', ripPacked);
         shaderProg.setUniform('u_rippleAmp', ampPacked);
         shaderProg.setUniform('u_rippleCol', colPacked);
 
-        // pack touch marks
-        const touchCount = Math.min(touchMarks.length, MAX_TOUCH_SAVE);
+        // pack touch marks with bounds checking
+        const touchCount = Math.min(Math.max(0, touchMarks.length), MAX_TOUCH_SAVE);
         const touchPacked = new Float32Array(MAX_TOUCH_SAVE * 3);
         const touchColPacked = new Float32Array(MAX_TOUCH_SAVE * 3);
-        for (let i = 0; i < touchCount; i++) {
-          touchPacked[i*3+0] = touchMarks[i].x;
-          touchPacked[i*3+1] = touchMarks[i].y;
-          touchPacked[i*3+2] = touchMarks[i].t;
-          touchColPacked[i*3+0] = touchMarks[i].col[0];
-          touchColPacked[i*3+1] = touchMarks[i].col[1];
-          touchColPacked[i*3+2] = touchMarks[i].col[2];
+        for (let i = 0; i < touchCount && i < touchMarks.length; i++) {
+          const tm = touchMarks[i];
+          touchPacked[i*3+0] = isFinite(tm.x) ? tm.x : 0;
+          touchPacked[i*3+1] = isFinite(tm.y) ? tm.y : 0;
+          touchPacked[i*3+2] = isFinite(tm.t) ? tm.t : 0;
+          if (tm.col && tm.col.length >= 3) {
+            touchColPacked[i*3+0] = clamp(tm.col[0], 0, 1);
+            touchColPacked[i*3+1] = clamp(tm.col[1], 0, 1);
+            touchColPacked[i*3+2] = clamp(tm.col[2], 0, 1);
+          }
         }
         shaderProg.setUniform('u_touchCount', touchCount);
         shaderProg.setUniform('u_touchPosT', touchPacked);
         shaderProg.setUniform('u_touchCol', touchColPacked);
 
-        // pack bubbles for shader
-        const bubCount = Math.min(bubbles.length, MAX_BUBBLES);
+        // pack bubbles for shader with bounds checking
+        const bubCount = Math.min(Math.max(0, bubbles.length), MAX_BUBBLES);
         const bubPacked = new Float32Array(MAX_BUBBLES * 4); // (x,y,r,stretch)
         const bubPopPacked = new Float32Array(MAX_BUBBLES);  // popAge
-        for (let i = 0; i < bubCount; i++) {
+        for (let i = 0; i < bubCount && i < bubbles.length; i++) {
           const b = bubbles[i];
-          bubPacked[i*4 + 0] = b.x;
-          bubPacked[i*4 + 1] = b.y;
-          bubPacked[i*4 + 2] = b.r;
-          bubPacked[i*4 + 3] = b.stretch || 0;
-          bubPopPacked[i]    = b.popAge || 0;
+          bubPacked[i*4 + 0] = isFinite(b.x) ? b.x : 0;
+          bubPacked[i*4 + 1] = isFinite(b.y) ? b.y : 0;
+          bubPacked[i*4 + 2] = isFinite(b.r) && b.r > 0 ? b.r : 0.01;
+          bubPacked[i*4 + 3] = isFinite(b.stretch) ? Math.max(0, b.stretch) : 0;
+          bubPopPacked[i]    = isFinite(b.popAge) ? Math.max(0, b.popAge) : 0;
         }
         shaderProg.setUniform('u_bubCount', bubCount);
         shaderProg.setUniform('u_bubbles', bubPacked);
@@ -1083,11 +1139,11 @@
         rect(-width/2, -height/2, width, height);
 
         // envelope-based ripple culling
-        const RIPPLE_EPS = 0.01;
+        const RIPPLE_ENVELOPE_EPS = 0.01;     // minimum envelope value before culling ripple
         for (let i = ripples.length - 1; i >= 0; i--) {
           const age = t - ripples[i].t;
           const upper = Math.exp(-WAVE_JS.DECAY * age) * (ripples[i].amp ?? 1);
-          if (upper < RIPPLE_EPS) ripples.splice(i, 1);
+          if (upper < RIPPLE_ENVELOPE_EPS) ripples.splice(i, 1);
         }
 
         prevScene.x = sMouseX; prevScene.y = sMouseY;
@@ -1186,8 +1242,8 @@
         const towardsA = (hx*ax + hy*ay) < 0.0;
         const base = lastRgbC;
         const tgt  = towardsA ? lastRgbA : lastRgbB;
-        const tint = mix3(base, tgt, 0.30);
-        const MERGE_R2 = 0.18 * 0.18;
+        const tint = mix3(base, tgt, TOUCH_MIX_FACTOR);
+        const MERGE_R2 = TOUCH_MERGE_RADIUS * TOUCH_MERGE_RADIUS;
         let idx = -1, best = 1e9;
         for (let i = 0; i < touchMarks.length; i++){
           const dx = sx - touchMarks[i].x, dy = sy - touchMarks[i].y;
@@ -1198,7 +1254,7 @@
           touchMarks[idx].t = t;
           touchMarks[idx].x = sx;
           touchMarks[idx].y = sy;
-          touchMarks[idx].col = mix3(touchMarks[idx].col, tint, 0.3);
+          touchMarks[idx].col = mix3(touchMarks[idx].col, tint, TOUCH_MIX_FACTOR);
           return idx;
         } else {
           touchMarks.push({ x:sx, y:sy, t:t, col:tint });
@@ -1244,9 +1300,9 @@
         if (b.popAge > 0) return;
         b.popAge = 1e-6;
         const tSize = bubbleSizeNorm(b.r);
-        bumpEnergy(ENERGY_POP_BASE + 0.45*tSize, (Math.random()<0.5?-1:1));
+        bumpEnergy(ENERGY_POP_BASE + ENERGY_POP_SCALE*tSize, (Math.random()<0.5?-1:1));
         if (spawnShock){
-          const amp = 0.15 + 1.25 * tSize;
+          const amp = POP_RIPPLE_BASE + POP_RIPPLE_SCALE * tSize;
           ripples.push({ x:b.x, y:b.y, t:t, amp, col: sampleBaseColorAt(b.x, b.y) });
           if (ripples.length > MAX_RIPPLES) ripples.shift();
         }
@@ -1269,7 +1325,7 @@
         const rise = BUBBLE_RISE_BASE + BUBBLE_RISE_SCALE * sizeNorm;
 
         bubbles[i] = { x, y, r: rNew, vx, vy, rise,
-          seed: Math.random()*1000, life: 0, popAge: 0, hitE: Math.max(bi.hitE, bj.hitE)*0.5, stretch: 0, hoverT: 0
+          seed: Math.random()*1000, life: 0, popAge: 0, hitE: Math.max(bi.hitE, bj.hitE)*MERGE_HITE_DECAY, stretch: 0, hoverT: 0
         };
         bubbles.splice(j, 1);
 
@@ -1277,7 +1333,7 @@
         ripples.push({ x, y, t: t, amp, col: sampleBaseColorAt(x, y) });
         if (ripples.length > MAX_RIPPLES) ripples.shift();
         // Re-enabled merge energy bump (reduced gain to avoid runaway color speed)
-        bumpEnergy(0.15 + 0.25*sizeNorm, (Math.random()<0.5?-1:1));
+        bumpEnergy(ENERGY_MERGE_BASE + ENERGY_MERGE_SCALE*sizeNorm, (Math.random()<0.5?-1:1));
       }
 
       // Color & math utils
