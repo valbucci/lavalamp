@@ -430,10 +430,29 @@
 
       // ===== Bubbles (tuning) =====
       const MAX_BUBBLES = 24;
-      const BUBBLE_SPAWN_EVERY = 0.75;
+      const BUBBLE_SPAWN_EVERY = 0.75;  // Base spawn interval
+      
+      // Adaptive spawn rate (FPS-based)
+      const ADAPTIVE_SPAWN_ENABLED = true;
+      const ADAPTIVE_SPAWN_SMOOTH = 0.08;  // How fast spawn interval lerps to target
+      const FPS_LOW_THRESHOLD = 45;        // FPS below this = low performance
+      const FPS_VERY_LOW_THRESHOLD = 30;   // FPS below this = very low performance
+      const FPS_HIGH_THRESHOLD = 90;       // FPS above this = high performance
+      const SPAWN_INTERVAL_NORMAL = 0.75;  // Normal spawn interval
+      const SPAWN_INTERVAL_LOW = 1.2;      // Low FPS spawn interval
+      const SPAWN_INTERVAL_VERY_LOW = 2.0; // Very low FPS spawn interval
+      const SPAWN_INTERVAL_HIGH = 0.6;     // High FPS spawn interval (more activity)
 
       const BUBBLE_MIN_R = 0.010, BUBBLE_MAX_R = 0.035;
       const BUBBLE_RIPPLE_MIN = 0.08, BUBBLE_RIPPLE_MAX = 0.28;
+      
+      // Temperature mode (energy-based spawning)
+      const TEMPERATURE_MODE_ENABLED = true;
+      const ENERGY_HIGH_THRESHOLD = 0.8;        // High energy threshold
+      const ENERGY_VERY_HIGH_THRESHOLD = 1.2;   // Very high energy threshold
+      const TEMP_SIZE_BOOST_HIGH = 1.15;        // 15% larger bubbles at high energy
+      const TEMP_SIZE_BOOST_VERY_HIGH = 1.25;   // 25% larger bubbles at very high energy
+      const TEMP_SPAWN_FREQ_BOOST = 0.15;       // 15% faster spawning at high energy (optional)
 
       // Bigger bubble rises faster (buoyancy-ish)
       const BUBBLE_RISE_BASE = 0.06;        // units/sec
@@ -450,10 +469,14 @@
       const BUBBLE_STRETCH_MAX  = 0.35;
       const BUBBLE_STRETCH_VEL  = 1.6;
 
-      // Cursor ↔ bubbles (softer, shorter-range)
-      const CURSOR_BUBBLE_SIGMA = 0.08;   // was 0.12
-      const CURSOR_BUBBLE_REPULSE = 0.02; // was 0.55
-      const CURSOR_BUBBLE_DRAG = 0.55;    // was 0.90
+      // Touch device detection
+      const isTouchDevice = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+      
+      // Cursor ↔ bubbles (adaptive based on device type)
+      // Touch devices need larger interaction area for easier control
+      const CURSOR_BUBBLE_SIGMA = isTouchDevice ? 0.12 : 0.08;   // Larger on touch devices
+      const CURSOR_BUBBLE_REPULSE = isTouchDevice ? 0.03 : 0.02; // Slightly stronger on touch
+      const CURSOR_BUBBLE_DRAG = 0.55;    // Same for both (was 0.90)
       const CURSOR_POKE_GAIN = 0.35;      // was 0.45
       const CURSOR_POKE_RADIUS = 0.9;
 
@@ -494,6 +517,9 @@
       // bubbles: {x,y,r, vx,vy, rise, seed, life, popAge, hitE, stretch, hoverT}
       const bubbles = [];
       let bubbleTimer = 0;
+      let currentSpawnInterval = BUBBLE_SPAWN_EVERY;  // Current spawn interval (smoothly adjusted)
+      let targetSpawnInterval = BUBBLE_SPAWN_EVERY;   // Target spawn interval (based on FPS)
+      let adaptiveMaxBubbles = MAX_BUBBLES;            // Adaptive max bubbles (reduced if FPS low)
 
       // Metaballs (JS-driven physics)
       const BLOB_COUNT = 5;
@@ -502,7 +528,7 @@
       const BLOB_DAMP_PER_SEC = 0.88;       // calmer
       const MOUSE_BLOB_PUSH = 0.6;          // softer
       const CONTACT_RADIUS_MULT = 0.98;     // tighter
-      const CURSOR_RADIUS = 0.03;           // smaller hit disk
+      const CURSOR_RADIUS = isTouchDevice ? 0.04 : 0.03;  // Larger hit disk on touch devices
       const SCENE_SMOOTH  = 0.15;
       const BORDER_MARGIN = 0.015;
       const HEART_BOUND_MARGIN = 0.42;
@@ -641,6 +667,11 @@
       }
 
       function setup(){
+        // Touch device detection logging
+        if (isTouchDevice) {
+          console.log('Touch device detected - using mobile-optimized controls');
+        }
+        
         // WebGL feature detection
         if (!window.WebGLRenderingContext) {
           const errorMsg = document.createElement('div');
@@ -720,20 +751,40 @@
         t += dt;
         
         // Performance monitoring
-        if (showPerformance) {
-          frameTimes.push(dt);
-          if (frameTimes.length > FPS_SAMPLE_SIZE) {
-            frameTimes.shift();
+        frameTimes.push(dt);
+        if (frameTimes.length > FPS_SAMPLE_SIZE) {
+          frameTimes.shift();
+        }
+        if (frameTimes.length > 0) {
+          const avgFrameTime = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+          currentFPS = Math.round(1.0 / avgFrameTime);
+          
+          // Warn if FPS drops below threshold (throttled to once per second)
+          if (showPerformance && currentFPS < FPS_WARNING_THRESHOLD && t - lastFpsWarning > 1.0) {
+            console.warn(`Low FPS detected: ${currentFPS} FPS (target: ${FPS_WARNING_THRESHOLD}+)`);
+            lastFpsWarning = t;
           }
-          if (frameTimes.length > 0) {
-            const avgFrameTime = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
-            currentFPS = Math.round(1.0 / avgFrameTime);
-            
-            // Warn if FPS drops below threshold (throttled to once per second)
-            if (currentFPS < FPS_WARNING_THRESHOLD && t - lastFpsWarning > 1.0) {
-              console.warn(`Low FPS detected: ${currentFPS} FPS (target: ${FPS_WARNING_THRESHOLD}+)`);
-              lastFpsWarning = t;
+          
+          // Adaptive spawn rate based on FPS
+          if (ADAPTIVE_SPAWN_ENABLED) {
+            // Determine target spawn interval based on FPS
+            if (currentFPS < FPS_VERY_LOW_THRESHOLD) {
+              targetSpawnInterval = SPAWN_INTERVAL_VERY_LOW;
+              adaptiveMaxBubbles = Math.max(12, MAX_BUBBLES * 0.5);  // Reduce max bubbles by 50%
+            } else if (currentFPS < FPS_LOW_THRESHOLD) {
+              targetSpawnInterval = SPAWN_INTERVAL_LOW;
+              adaptiveMaxBubbles = Math.max(16, MAX_BUBBLES * 0.67);  // Reduce max bubbles by 33%
+            } else if (currentFPS >= FPS_HIGH_THRESHOLD) {
+              targetSpawnInterval = SPAWN_INTERVAL_HIGH;
+              adaptiveMaxBubbles = MAX_BUBBLES;  // Full bubble count
+            } else {
+              targetSpawnInterval = SPAWN_INTERVAL_NORMAL;
+              adaptiveMaxBubbles = MAX_BUBBLES;  // Full bubble count
             }
+            
+            // Smooth lerp towards target spawn interval
+            const spawnLerp = easeDT(ADAPTIVE_SPAWN_SMOOTH, dt);
+            currentSpawnInterval = lerp(currentSpawnInterval, targetSpawnInterval, spawnLerp);
           }
         }
 
@@ -823,6 +874,7 @@
 
         // ease global multipliers
         satMul = lerp(satMul, satMulTarget, EASE_SV_DT);
+        // briMul is handled after temperature mode visual feedback (below)
         briMul = lerp(briMul, briMulTarget, EASE_SV_DT);
 
         // ripple → heart coupling
@@ -981,9 +1033,25 @@
         // ===== Bubbles: spawn / update / interact / merge / pop =====
         // ==== Physics: Bubble System ====
         bubbleTimer += dt;
-        while (bubbleTimer >= BUBBLE_SPAWN_EVERY) {
+        let spawnInterval = ADAPTIVE_SPAWN_ENABLED ? currentSpawnInterval : BUBBLE_SPAWN_EVERY;
+        
+        // Temperature mode: increase spawn frequency with energy
+        if (TEMPERATURE_MODE_ENABLED) {
+          const energyBoost = Math.min(1.0, interactionEnergy / ENERGY_HIGH_THRESHOLD);
+          spawnInterval *= (1.0 - TEMP_SPAWN_FREQ_BOOST * energyBoost);
+        }
+        
+        while (bubbleTimer >= spawnInterval) {
           spawnBubble();
-          bubbleTimer -= BUBBLE_SPAWN_EVERY;
+          bubbleTimer -= spawnInterval;
+        }
+        
+        // Adaptive bubble culling: remove oldest bubbles if count exceeds adaptive max
+        if (ADAPTIVE_SPAWN_ENABLED && bubbles.length > adaptiveMaxBubbles) {
+          // Sort by life (oldest first) and remove oldest
+          bubbles.sort((a, b) => a.life - b.life);
+          const toRemove = bubbles.length - adaptiveMaxBubbles;
+          bubbles.splice(0, toRemove);
         }
 
         const halfXScene = (width/height)*0.5, halfYScene = 0.5;
@@ -1243,22 +1311,34 @@
                     * (0.45 + 0.55 * Math.abs(dir));
         palPhase += (dir >= 0 ? speed : -speed) * dt;
         COLOR_SPEED_BOOST = 0.75 + 2.2 * smoothEnergy;
+        
+        // Temperature mode: visual feedback - subtle intensity increase when "hot"
+        let tempBrightnessBoost = 1.0;
+        if (TEMPERATURE_MODE_ENABLED) {
+          const tempEnergy = Math.min(1.5, interactionEnergy);
+          const tempIntensity = tempEnergy > ENERGY_HIGH_THRESHOLD ? 
+            Math.min(1.0, (tempEnergy - ENERGY_HIGH_THRESHOLD) / (ENERGY_VERY_HIGH_THRESHOLD - ENERGY_HIGH_THRESHOLD)) : 0.0;
+          // Subtle brightness boost when hot (max 5% increase)
+          tempBrightnessBoost = 1.0 + tempIntensity * 0.05;
+        }
 
         // build colors
+        // Apply temperature mode brightness boost (temporary, doesn't affect user's brightness setting)
+        const effectiveBriMul = briMul * tempBrightnessBoost;
         const rgbA = hsb2rgb(
           wrap01(hueA/360),
           clamp(anchors.A.s + jitter(anchors.A.s, seeds.A + 37, SAT_JITTER), 0, 1) * satMul,
-          clamp(anchors.A.v + jitter(anchors.A.v, seeds.A + 73, VAL_JITTER), 0, 1) * briMul
+          clamp(anchors.A.v + jitter(anchors.A.v, seeds.A + 73, VAL_JITTER), 0, 1) * effectiveBriMul
         );
         const rgbB = hsb2rgb(
           wrap01(hueB/360),
           clamp(anchors.B.s + jitter(anchors.B.s, seeds.B + 37, SAT_JITTER), 0, 1) * satMul,
-          clamp(anchors.B.v + jitter(anchors.B.v, seeds.B + 73, VAL_JITTER), 0, 1) * briMul
+          clamp(anchors.B.v + jitter(anchors.B.v, seeds.B + 73, VAL_JITTER), 0, 1) * effectiveBriMul
         );
         const rgbC = hsb2rgb(
           wrap01(hueC/360),
           clamp(anchors.C.s + jitter(anchors.C.s, seeds.C + 37, SAT_JITTER), 0, 1) * satMul,
-          clamp(anchors.C.v + jitter(anchors.C.v, seeds.C + 73, VAL_JITTER), 0, 1) * briMul
+          clamp(anchors.C.v + jitter(anchors.C.v, seeds.C + 73, VAL_JITTER), 0, 1) * effectiveBriMul
         );
 
         lastRgbA = rgbA; lastRgbB = rgbB; lastRgbC = rgbC;
@@ -1915,7 +1995,21 @@
         const halfX = (width/height)*0.5;
         const x = (Math.random()*2 - 1) * (halfX - 0.06);
         const y = -0.56;
-        const r = BUBBLE_MIN_R + Math.random() * (BUBBLE_MAX_R - BUBBLE_MIN_R);
+        
+        // Temperature mode: adjust bubble size based on interaction energy
+        let maxR = BUBBLE_MAX_R;
+        if (TEMPERATURE_MODE_ENABLED) {
+          const smoothEnergy = Math.min(1.5, interactionEnergy);
+          if (smoothEnergy > ENERGY_VERY_HIGH_THRESHOLD) {
+            maxR = BUBBLE_MAX_R * TEMP_SIZE_BOOST_VERY_HIGH;
+          } else if (smoothEnergy > ENERGY_HIGH_THRESHOLD) {
+            // Interpolate between normal and high boost
+            const t = (smoothEnergy - ENERGY_HIGH_THRESHOLD) / (ENERGY_VERY_HIGH_THRESHOLD - ENERGY_HIGH_THRESHOLD);
+            maxR = BUBBLE_MAX_R * (1.0 + (TEMP_SIZE_BOOST_HIGH - 1.0) * (1.0 - t) + (TEMP_SIZE_BOOST_VERY_HIGH - 1.0) * t);
+          }
+        }
+        
+        const r = BUBBLE_MIN_R + Math.random() * (maxR - BUBBLE_MIN_R);
         const sizeNorm = (r - BUBBLE_MIN_R) / (BUBBLE_MAX_R - BUBBLE_MIN_R);
         const rise = BUBBLE_RISE_BASE + BUBBLE_RISE_SCALE * sizeNorm;
         bubbles.push({
@@ -1923,7 +2017,9 @@
           seed: Math.random()*1000, life: 0, popAge: 0, hitE: 0,
           stretch: 0, hoverT: 0
         });
-        if (bubbles.length > MAX_BUBBLES) bubbles.shift();
+        // Use adaptive max bubbles if enabled, otherwise use MAX_BUBBLES
+        const maxBubbles = ADAPTIVE_SPAWN_ENABLED ? adaptiveMaxBubbles : MAX_BUBBLES;
+        if (bubbles.length > maxBubbles) bubbles.shift();
       }
       function bubbleRippleAmp(r){
         const t = Math.max(0, Math.min(1, (r - BUBBLE_MIN_R) / (BUBBLE_MAX_R - BUBBLE_MIN_R)));
