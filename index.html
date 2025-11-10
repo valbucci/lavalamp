@@ -55,6 +55,9 @@
   uniform vec3  u_ripples[MAX_RIPPLES];   // x, y, t0
   uniform float u_rippleAmp[MAX_RIPPLES];
   uniform vec3  u_rippleCol[MAX_RIPPLES]; // sampled background color at click
+  uniform float u_rippleSigma[MAX_RIPPLES]; // per-ripple sigma (wave width)
+  uniform float u_rippleDecay[MAX_RIPPLES]; // per-ripple decay rate
+  uniform float u_rippleAtten[MAX_RIPPLES]; // per-ripple attenuation
 
   // Metaballs (driven from JS — enables pointer collision)
   const int MAX_BLOBS = 8;                // must match/ exceed JS BLOB_COUNT
@@ -148,7 +151,10 @@
       float phaseDist = dist - WAVE_SPEED * age;
       // Clamp phaseDist to prevent extreme exp() values
       phaseDist = clamp(phaseDist, -50.0, 50.0);
-      float envelope  = exp( - (phaseDist*phaseDist) / (2.0 * WAVE_SIGMA * WAVE_SIGMA) ) * exp(-WAVE_DECAY * age);
+      // Use per-ripple parameters if available, otherwise use uniform defaults
+      float rippleSigma = u_rippleSigma[i] > 0.0 ? u_rippleSigma[i] : WAVE_SIGMA;
+      float rippleDecay = u_rippleDecay[i] > 0.0 ? u_rippleDecay[i] : WAVE_DECAY;
+      float envelope  = exp( - (phaseDist*phaseDist) / (2.0 * rippleSigma * rippleSigma) ) * exp(-rippleDecay * age);
       // Clamp envelope to prevent overflow
       envelope = clamp(envelope, 0.0, 10.0);
       float carrier   = cos(6.2831853 * WAVE_FREQ * phaseDist);
@@ -170,12 +176,14 @@
       float phaseDist2 = distDef - WAVE_SPEED * age;
       // Clamp phaseDist2 to prevent extreme exp() values
       phaseDist2 = clamp(phaseDist2, -50.0, 50.0);
-      float envelope2  = exp( - (phaseDist2*phaseDist2) / (2.0 * WAVE_SIGMA * WAVE_SIGMA) ) * exp(-WAVE_DECAY * age);
+      float envelope2  = exp( - (phaseDist2*phaseDist2) / (2.0 * rippleSigma * rippleSigma) ) * exp(-rippleDecay * age);
       // Clamp envelope2 to prevent overflow
       envelope2 = clamp(envelope2, 0.0, 10.0);
       float carrier2   = cos(6.2831853 * WAVE_FREQ * phaseDist2);
 
-      float att2       = envelope2 / sqrt(max(1.0, 1.0 + WAVE_ATTEN * distDef));
+      // Use per-ripple attenuation if available
+      float rippleAtten = u_rippleAtten[i] > 0.0 ? u_rippleAtten[i] : WAVE_ATTEN;
+      float att2       = envelope2 / sqrt(max(1.0, 1.0 + rippleAtten * distDef));
       float damp       = 1.0 - 0.35 * hover * crest;
       disp += nd * (att2 * carrier2 * damp) * RIPPLE_DISP * u_rippleAmp[i];
 
@@ -396,6 +404,7 @@
 
       // Motion & easing
       const SPEED_ROT = 0.05, SPEED_COLOR = 0.03;
+      const ROT_NOISE_SMOOTH = 0.12;  // Smoothing for rotation noise (reduces jitter)
       const EASE_ROT  = 0.02, EASE_HUE    = 0.02;
 
       // Scroll dimmer
@@ -543,14 +552,82 @@
       const BODY_REJECT_ISO  = 0.85;  // trigger less often (was 0.70)
       const BODY_REJECT_GAIN = 0.25;  // gentler (was 0.90)
       const BODY_REJECT_MAX  = 0.80;  // clamp smaller (was 1.20)
+      const CURSOR_STATIONARY_THRESHOLD = 0.01;  // cursor speed threshold for stationary detection
+      const WRAP_TANGENTIAL_GAIN = 0.4;  // gain for tangential wrapping force when cursor is stationary
+      const SPLIT_REJECT_GAIN = 2.5;  // stronger rejection when cursor is moving (for visual splitting) - increased from 1.2
+      const SPLIT_REJECT_MAX = 3.5;   // higher max force when moving (allows more separation) - increased from 2.0
+      const SPLIT_SPEED_SCALE = 4.0;  // scale rejection force with cursor speed - increased from 3.0
+      
+      const MASS_BASED_SPLIT_ENABLED = true;  // use mass-based physics (smaller blobs drift further)
+      const MASS_INVERSE_SCALE = 3.0;  // how much smaller blobs are affected more (inverse mass scaling)
+      const SPLIT_MERGE_DISTANCE = 0.4;  // distance threshold for natural merge (when groups touch again)
+      const SPLIT_MIN_SEPARATION_TIME = 2.5;  // minimum time before groups can merge (prevents immediate re-merge)
+      const MERGE_LOCATION_OFFSET = 0.15;  // random offset for merge location (makes merge happen elsewhere)
+      const SPLIT_ENERGY_BOOST = 1.8;  // energy boost when split occurs (affects background movement/color significantly)
+      const SPLIT_COLOR_SHIFT = 60;  // degrees of hue shift when split occurs (affects blob colors directly)
+      const SPLIT_COLOR_SHIFT_SPEED = 0.15;  // speed of color shift lerp (lower = slower, more gradual)
 
+      // Cursor & random split (group separation) parameters (slow lava-lamp pacing)
+      const CURSOR_SPLIT_SPEED_THRESHOLD = 0.018;   // minimum cursor speed to trigger split
+      const CURSOR_SPLIT_FIELD_THRESHOLD = 0.55;    // metaball field threshold at cursor
+      const CURSOR_SPLIT_MIN_GAP = 3.5;             // minimum seconds between cursor splits
+      const CURSOR_SPLIT_DURATION = 7.5;            // total duration of cursor-driven separation
+      const CURSOR_SPLIT_STRENGTH = 0.22;           // base offset distance for cursor split
+
+      const RANDOM_SPLIT_INTERVAL_MIN = 9.0;        // minimum seconds between random splits
+      const RANDOM_SPLIT_INTERVAL_MAX = 14.0;       // maximum seconds between random splits
+      const RANDOM_SPLIT_DURATION_MIN = 18.0;       // minimum total duration for random split separation
+      const RANDOM_SPLIT_DURATION_MAX = 26.0;       // maximum total duration for random split separation
+      const RANDOM_SPLIT_STRENGTH = 0.18;           // base offset distance for random splits
+      
+      // Random blob elongation and metaball detachment
+      const ELONGATION_ENABLED = true;
+      const ELONGATION_INTERVAL = 5.0;  // seconds between elongation attempts
+      const ELONGATION_CHANCE = 0.4;   // probability of elongation when interval triggers
+      const ELONGATION_DURATION = 2.5;  // how long elongation lasts
+      const ELONGATION_STRENGTH = 3.0;  // how much to stretch the blob (multiplier for orbit radius) - stronger for visible splits
+      const DETACHMENT_DISTANCE = 0.32;  // distance from centroid to trigger detachment (critical point for natural separation)
+      const ELONGATION_DETACHMENT_DISTANCE = 0.24;  // distance from heart during elongation (lowered for easier detachment)
+      const BASE_ORBIT_RADIUS = 0.16;  // typical base orbit radius (average of 0.14-0.18 range)
+      const ELONGATION_MIN_DIRECTION = 0.3;  // minimum dot product for elongation direction (more lenient, was 0.0)
+      const DETACHED_BUBBLE_FORCE = 0.12;  // force for detached metaballs to bubble around (reduced from 0.15)
+      // Spontaneous split detection
+      const SPONTANEOUS_SPLIT_DISTANCE = 0.35;  // distance from centroid to trigger spontaneous split
+      // Detached metaball physics (independent, free-floating)
+      const DETACHED_DRIFT_STRENGTH = 0.12;  // strength of random walk drift (increased from 0.08)
+      const DETACHED_SWIRL_SPEED = 0.5;  // rotation speed for swirling motion (radians per second)
+      const DETACHED_SWIRL_RADIUS = 0.12;  // size of circular motion
+      const DETACHED_BUOYANCY = 0.025;      // upward force so detached metaballs float (increased for stronger rise)
+      const DETACHED_FALL_SPEED = 0.020;    // downward force when falling back down
+      const DETACHED_TOP_TURNAROUND = 0.08; // distance from top where they start falling back
+      const DETACHED_DRAG = 0.90;           // velocity damping for detached metaballs
+      const DETACHED_MAX_SPEED = 0.25;      // cap speed for detached metaballs
+      const DETACHED_BOUNDARY_AVOID = 0.6;  // strength of boundary avoidance (reduced from 0.8 to prevent corner-sticking)
+      const DETACHED_BOUNDARY_EDGE_DISTANCE = 0.08;  // distance from edge to activate boundary avoidance (increased from 0.05)
+      const DETACHED_BOUNDARY_REJECT = 0.15;  // subtle rejection force against boundaries (gentle push away from edges)
+      const DETACHED_BOUNDARY_REJECT_DISTANCE = 0.2;  // distance from edge where rejection force activates
+      const DETACHED_MIN_VELOCITY = 0.02;  // minimum speed to prevent getting stuck
+      const DETACHED_VELOCITY_BOOST = 0.05;  // random push when too slow
+      // Merge detection (field-based)
+      const MERGE_FIELD_THRESHOLD = 0.35;  // field value when definitely touching (reduced from 0.5 for more responsive merging)
+      const MERGE_FIELD_MIN = 0.20;  // minimum field value for secondary merge check (reduced from 0.25)
+      const MERGE_OVERLAP_THRESHOLD = 0.95;  // fraction of radii for overlap detection (merge when physically overlapping)
+      // Gentle attraction only when close to main blob
+      const DETACHED_ATTRACTION_STRENGTH = 0.25;  // gentle attraction when close (reduced from 0.35)
+      const DETACHED_ATTRACTION_DISTANCE = 0.5;  // distance at which attraction activates
+      const DETACHED_REATTACH_DAMP = 0.5;  // velocity damping applied on re-attachment (increased from 0.35)
       // Wave params mirrored from shader for heart coupling
       const WAVE_JS = { SPEED: 0.65, SIGMA: 0.12, FREQ: 7.0, DECAY: 0.45, ATTEN: 3.0, HEART_COUPLE: 0.18 };
+      
+      // Merge wave parameters (much smaller radius, faster decay)
+      const MERGE_WAVE_SIGMA = 0.06;   // Half the normal sigma - much narrower waves
+      const MERGE_WAVE_DECAY = 1.2;    // Much faster decay - die out quickly
+      const MERGE_WAVE_ATTEN = 5.0;     // Higher attenuation - shorter range
       const TAU = Math.PI * 2;
 
       const blobs = Array.from({length: BLOB_COUNT}, (_, i) => ({
         x: 0, y: 0, vx: 0, vy: 0,
-        r: 0.22 + 0.03 * Math.sin(i * 6.28318 / BLOB_COUNT),
+        r: (0.22 + 0.03 * Math.sin(i * 6.28318 / BLOB_COUNT)) * 0.9,  // 10% smaller
         ang: i * (Math.PI * 2 / BLOB_COUNT),
         rate: 0.6 + 0.25 * Math.random(),
         orbit: 0.14 + 0.04 * Math.random(),
@@ -562,8 +639,92 @@
       const HEART_DAMP   = 0.86;
 
       let shaderProg, hud, hudTimer = null;
-      let t = 0, angle = 0, angleTarget = 0;
+      let t = 0, angle = 0, angleTarget = 0, angleTargetSmoothed = 0;
       let hueA = 0, hueB = 0, hueC = 0;
+      let lastElongationTime = 0;  // track last elongation time
+      let isElongated = false;  // whether blob is currently elongated
+      let elongationStartTime = 0;  // time when elongation started
+      let elongationDirection = { x: 1, y: 0 };  // direction of elongation
+      let detachedBlobs = new Set();  // set of blob indices that are detached
+      const detachedTimes = new Array(BLOB_COUNT).fill(-Infinity);
+      const detachedPhases = new Array(BLOB_COUNT).fill(0);
+
+      // Group split state (for cursor / random triggered splits)
+      let groupSplitActive = false;
+      let groupSplitStartTime = 0;
+      let groupSplitTotalDuration = 0;
+      let groupSplitRiseDuration = 0;
+      let groupSplitHoldDuration = 0;
+      let groupSplitDecayDuration = 0;
+      let groupSplitMaxOffset = 0;
+      let groupSplitOffset = 0;
+      let groupSplitPrevOffset = 0;
+      let groupSplitOffsetVelocity = 0;
+      let groupSplitProgress = 0;
+      let groupSplitAxis = { x: 1, y: 0 };
+      let lastGroupSplitTime = -Infinity;
+      const splitGroups = new Array(BLOB_COUNT).fill(1);
+      let nextRandomSplitTime = RANDOM_SPLIT_INTERVAL_MIN + (RANDOM_SPLIT_INTERVAL_MAX - RANDOM_SPLIT_INTERVAL_MIN) * Math.random();
+
+      function triggerGroupSplit(time, axisX, axisY, duration, maxOffset){
+        const len = Math.hypot(axisX, axisY);
+        if (len < 1e-6) return;
+
+        const totalDuration = Math.max(4.0, duration);
+        const targetOffset = Math.max(0.05, maxOffset);
+
+        if (groupSplitActive) {
+          const elapsed = time - groupSplitStartTime;
+          const remaining = groupSplitTotalDuration - elapsed;
+          // Allow a new split if it will last longer or reach further, otherwise ignore
+          if (targetOffset <= groupSplitMaxOffset && remaining > totalDuration * 0.5) {
+            return;
+          }
+        }
+
+        groupSplitAxis.x = axisX / len;
+        groupSplitAxis.y = axisY / len;
+
+        groupSplitTotalDuration = totalDuration;
+        groupSplitRiseDuration = Math.max(2.0, totalDuration * 0.45);
+        groupSplitDecayDuration = Math.max(2.0, totalDuration * 0.45);
+        const budget = groupSplitRiseDuration + groupSplitDecayDuration;
+        groupSplitHoldDuration = Math.max(0, totalDuration - budget);
+        groupSplitMaxOffset = targetOffset;
+        groupSplitOffset = 0;
+        groupSplitPrevOffset = 0;
+        groupSplitOffsetVelocity = 0;
+        groupSplitProgress = 0;
+        groupSplitStartTime = time;
+        lastGroupSplitTime = time;
+        groupSplitActive = true;
+
+        // Assign blobs to sides based on projection on axis
+        for (let i = 0; i < BLOB_COUNT; i++){
+          const bx = blobs[i].x - heart.x;
+          const by = blobs[i].y - heart.y;
+          const dot = bx * groupSplitAxis.x + by * groupSplitAxis.y;
+          splitGroups[i] = dot >= 0 ? 1 : -1;
+        }
+
+        const hueSign = Math.random() < 0.5 ? 1 : -1;
+        const colorScale = clamp(targetOffset / 0.32, 0.25, 1.0);
+        const hueShift = SPLIT_COLOR_SHIFT * colorScale * hueSign;
+        splitColorShiftTarget.A = clamp(splitColorShiftTarget.A + hueShift, -120, 120);
+        splitColorShiftTarget.B = clamp(splitColorShiftTarget.B + hueShift * 0.7, -90, 90);
+        splitColorShiftTarget.C = clamp(splitColorShiftTarget.C + hueShift * 0.5, -75, 75);
+
+        satMulTarget = clamp(satMulTarget + 0.02 * colorScale, 0.75, 1.20);
+        briMulTarget = clamp(briMulTarget + 0.03 * colorScale, 0.75, 1.25);
+
+        bumpEnergy(SPLIT_ENERGY_BOOST * (0.3 + colorScale * 0.55), hueSign);
+
+        // Schedule the next random split after this one winds down
+        const interval = RANDOM_SPLIT_INTERVAL_MIN + (RANDOM_SPLIT_INTERVAL_MAX - RANDOM_SPLIT_INTERVAL_MIN) * Math.random();
+        nextRandomSplitTime = time + totalDuration + interval;
+      }
+      let splitColorShiftTarget = { A: 0, B: 0, C: 0 };  // target color shift (gradual lerp)
+      let splitColorShiftCurrent = { A: 0, B: 0, C: 0 };  // current color shift (lerping toward target)
       let satMul = 1.00, satMulTarget = 1.00;
       let briMul = 1.00, briMulTarget = 1.00;
       
@@ -815,17 +976,42 @@
         const biasY = unit.y * ms * MOUSE_WEIGHT_NOISE;
 
         // mouse in scene space (for blob contact)
-        const sMouseX = (mouseX / width - 0.5) * (width / height);
-        const sMouseY = (0.5 - mouseY / height);
-        const vMouseSceneX = vSmooth.x / height;
-        const vMouseSceneY = vSmooth.y / height;
+        // Check if cursor is within window bounds (handle cursor leaving window)
+        const cursorInWindowBounds = isFinite(mouseX) && isFinite(mouseY) && 
+                                mouseX >= 0 && mouseX <= width && 
+                                mouseY >= 0 && mouseY <= height;
+        
+        let sMouseX, sMouseY;
+        if (cursorInWindowBounds) {
+          sMouseX = (mouseX / width - 0.5) * (width / height);
+          sMouseY = (0.5 - mouseY / height);
+        } else {
+          // Cursor outside window - invalidate cursor position
+          // Don't update sScene, let it fade out naturally
+          sMouseX = sScene.ok ? sScene.x : 0;
+          sMouseY = sScene.ok ? sScene.y : 0;
+          // Reset velocity when cursor leaves
+          lastMouseSceneVel.x = 0;
+          lastMouseSceneVel.y = 0;
+        }
+        
+        const vMouseSceneX = cursorInWindowBounds ? (vSmooth.x / height) : 0;
+        const vMouseSceneY = cursorInWindowBounds ? (vSmooth.y / height) : 0;
         lastMouseSceneVel.x = vMouseSceneX;
         lastMouseSceneVel.y = vMouseSceneY;
 
-        // Smooth scene-space pointer
-        if (!sScene.ok){ sScene.x = sMouseX; sScene.y = sMouseY; sScene.ok = true; }
-        sScene.x = lerp(sScene.x, sMouseX, SCENE_SMOOTH);
-        sScene.y = lerp(sScene.y, sMouseY, SCENE_SMOOTH);
+        // Smooth scene-space pointer (only if cursor is in window)
+        if (cursorInWindowBounds) {
+          if (!sScene.ok){ sScene.x = sMouseX; sScene.y = sMouseY; sScene.ok = true; }
+          sScene.x = lerp(sScene.x, sMouseX, SCENE_SMOOTH);
+          sScene.y = lerp(sScene.y, sMouseY, SCENE_SMOOTH);
+        } else {
+          // Cursor outside window - fade cursor position toward center
+          if (sScene.ok) {
+            sScene.x = lerp(sScene.x, 0, SCENE_SMOOTH * 2);  // Faster fade
+            sScene.y = lerp(sScene.y, 0, SCENE_SMOOTH * 2);
+          }
+        }
         
         // Validate scene-space cursor
         sScene.x = validatePhysicsValue(sScene.x, 0, 'sScene.x');
@@ -860,17 +1046,39 @@
         // rotation wander (use smoothed energy for smoother changes)
         const smoothEnergyRot = Math.min(1.0, interactionEnergy);
         const SPEED_ROT_EFF = SPEED_ROT * (0.55 + 1.75 * smoothEnergyRot);
-        angleTarget = map(
+        // Calculate raw noise-based target
+        const angleTargetRaw = map(
           noise(t * SPEED_ROT_EFF + seeds.rot + (biasX + biasY) * (0.5 + 0.7*smoothEnergyRot)),
           0, 1, -Math.PI, Math.PI
         );
+        // Smooth the target to reduce jitter (epileptic effect)
+        angleTargetSmoothed = lerpAngle(angleTargetSmoothed, angleTargetRaw, easeDT(ROT_NOISE_SMOOTH, dt));
+        angleTarget = angleTargetSmoothed;
+        // Then lerp current angle toward smoothed target
         angle = lerpAngle(angle, angleTarget, easeDT(EASE_ROT, dt));
 
-        // hues wander around current anchors
+        // Gradual color shift from split (lerp toward target)
+        const colorShiftLerp = easeDT(SPLIT_COLOR_SHIFT_SPEED, dt);
+        splitColorShiftCurrent.A = lerp(splitColorShiftCurrent.A, splitColorShiftTarget.A, colorShiftLerp);
+        splitColorShiftCurrent.B = lerp(splitColorShiftCurrent.B, splitColorShiftTarget.B, colorShiftLerp);
+        splitColorShiftCurrent.C = lerp(splitColorShiftCurrent.C, splitColorShiftTarget.C, colorShiftLerp);
+        
+        // Decay color shift targets back to zero when not elongated or detached
+        if (!isElongated && detachedBlobs.size === 0) {
+          splitColorShiftTarget.A *= Math.pow(0.95, dt);
+          splitColorShiftTarget.B *= Math.pow(0.95, dt);
+          splitColorShiftTarget.C *= Math.pow(0.95, dt);
+        }
+        
+        // hues wander around current anchors (with split color shift applied)
         const anchors = anchorsForPhase(palPhase);
-        updateHue('A', anchors.A, seeds.A, biasX, biasY);
-        updateHue('B', anchors.B, seeds.B, biasX, biasY);
-        updateHue('C', anchors.C, seeds.C, biasX, biasY);
+        // Apply gradual color shift to base hues
+        const baseHueA = anchors.A.h + splitColorShiftCurrent.A;
+        const baseHueB = anchors.B.h + splitColorShiftCurrent.B;
+        const baseHueC = anchors.C.h + splitColorShiftCurrent.C;
+        updateHue('A', { h: baseHueA, s: anchors.A.s, v: anchors.A.v }, seeds.A, biasX, biasY);
+        updateHue('B', { h: baseHueB, s: anchors.B.s, v: anchors.B.v }, seeds.B, biasX, biasY);
+        updateHue('C', { h: baseHueC, s: anchors.C.s, v: anchors.C.v }, seeds.C, biasX, biasY);
 
         // ease global multipliers
         satMul = lerp(satMul, satMulTarget, EASE_SV_DT);
@@ -885,9 +1093,13 @@
           const dx = heart.x - rp.x, dy = heart.y - rp.y;
           const dist = Math.hypot(dx, dy) + 1e-6;
           const ndx = dx / dist, ndy = dy / dist;
+          // Use per-ripple parameters if available, otherwise use defaults
+          const rpSigma = (rp.sigma && rp.sigma > 0) ? rp.sigma : WAVE_JS.SIGMA;
+          const rpDecay = (rp.decay && rp.decay > 0) ? rp.decay : WAVE_JS.DECAY;
+          const rpAtten = (rp.atten && rp.atten > 0) ? rp.atten : WAVE_JS.ATTEN;
           const phaseDist = dist - WAVE_JS.SPEED * age;
-          const envelope = Math.exp(-(phaseDist*phaseDist) / (2 * WAVE_JS.SIGMA * WAVE_JS.SIGMA)) * Math.exp(-WAVE_JS.DECAY * age);
-          const att = envelope / Math.sqrt(1 + WAVE_JS.ATTEN * dist);
+          const envelope = Math.exp(-(phaseDist*phaseDist) / (2 * rpSigma * rpSigma)) * Math.exp(-rpDecay * age);
+          const att = envelope / Math.sqrt(1 + rpAtten * dist);
           const carrier = Math.cos(TAU * WAVE_JS.FREQ * phaseDist);
           const push = att * carrier * (rp.amp ?? 1) * WAVE_JS.HEART_COUPLE * dt * 60.0;
           heart.vx += ndx * push;
@@ -923,50 +1135,488 @@
         const dampB = Math.pow(BLOB_DAMP_PER_SEC, dt);
         let touchingBlob = false;
 
+        // Check if cursor is in window (for blob interactions)
+        const cursorInWindow = isFinite(sScene.x) && isFinite(sScene.y) && sScene.ok;
+        
         // Field value at cursor
         const gAtCursor = new Array(BLOB_COUNT);
         let Fcursor = 0;
-        for (let i = 0; i < BLOB_COUNT; i++) {
-          const bb = blobs[i];
-          const dx = sScene.x - bb.x, dy = sScene.y - bb.y;
-          const r2 = bb.r * bb.r;
-          const gi = Math.exp(-(dx*dx + dy*dy) / (2 * r2));
-          gAtCursor[i] = gi;
-          Fcursor += gi;
+        if (cursorInWindow) {
+          for (let i = 0; i < BLOB_COUNT; i++) {
+            const bb = blobs[i];
+            const dx = sScene.x - bb.x, dy = sScene.y - bb.y;
+            const r2 = bb.r * bb.r;
+            const gi = Math.exp(-(dx*dx + dy*dy) / (2 * r2));
+            gAtCursor[i] = gi;
+            Fcursor += gi;
+          }
+        } else {
+          // Cursor outside window - zero field
+          for (let i = 0; i < BLOB_COUNT; i++) {
+            gAtCursor[i] = 0;
+          }
+          Fcursor = 0;
         }
+        const cursorSpeed = Math.hypot(lastMouseSceneVel.x, lastMouseSceneVel.y);
+        if (cursorInWindow && cursorSpeed > CURSOR_SPLIT_SPEED_THRESHOLD && Fcursor > CURSOR_SPLIT_FIELD_THRESHOLD) {
+          if ((t - lastGroupSplitTime) > CURSOR_SPLIT_MIN_GAP) {
+            const moveLen = cursorSpeed || 1e-6;
+            const moveX = lastMouseSceneVel.x / moveLen;
+            const moveY = lastMouseSceneVel.y / moveLen;
+            const sepX = -moveY;
+            const sepY = moveX;
+            const speedFactor = clamp(cursorSpeed * 45.0, 0, 1.4);
+            const durationScale = clamp(0.85 + speedFactor * 0.4, 0.85, 1.45);
+            const strength = clamp(CURSOR_SPLIT_STRENGTH * (0.6 + speedFactor), 0.10, 0.32);
+            triggerGroupSplit(t, sepX, sepY, CURSOR_SPLIT_DURATION * durationScale, strength);
+            isElongated = false; // cancel elongation if manual split occurs
+          }
+        }
+
+        // Random group splits (independent of cursor) for organic bubbling
+        if (!groupSplitActive && t >= nextRandomSplitTime && (t - lastGroupSplitTime) > 0.35) {
+          const axisAngle = Math.random() * TAU;
+          const axisX = Math.cos(axisAngle);
+          const axisY = Math.sin(axisAngle);
+          const strength = RANDOM_SPLIT_STRENGTH * (0.6 + Math.random() * 0.6);
+          const duration = RANDOM_SPLIT_DURATION_MIN + (RANDOM_SPLIT_DURATION_MAX - RANDOM_SPLIT_DURATION_MIN) * Math.random();
+          triggerGroupSplit(t, axisX, axisY, duration, strength);
+          isElongated = false;
+        }
+
+        let groupSplitPhase = 0;
+        if (groupSplitActive) {
+          const elapsed = t - groupSplitStartTime;
+          if (elapsed >= groupSplitTotalDuration) {
+            groupSplitActive = false;
+            groupSplitMaxOffset = 0;
+            groupSplitOffset = 0;
+            groupSplitPrevOffset = 0;
+            groupSplitOffsetVelocity = 0;
+            groupSplitProgress = 0;
+          } else {
+            groupSplitPhase = clamp(elapsed / groupSplitTotalDuration, 0, 1);
+            let offsetNorm = 0;
+            if (elapsed <= groupSplitRiseDuration) {
+              const r = clamp(elapsed / Math.max(1e-6, groupSplitRiseDuration), 0, 1);
+              offsetNorm = r * r * (3 - 2 * r);
+            } else if (elapsed <= groupSplitRiseDuration + groupSplitHoldDuration) {
+              offsetNorm = 1;
+            } else {
+              const decayElapsed = elapsed - groupSplitRiseDuration - groupSplitHoldDuration;
+              const decayNorm = clamp(decayElapsed / Math.max(1e-6, groupSplitDecayDuration), 0, 1);
+              const ease = decayNorm * decayNorm * (3 - 2 * decayNorm);
+              offsetNorm = 1 - ease;
+            }
+            const newOffset = groupSplitMaxOffset * offsetNorm;
+            groupSplitOffsetVelocity = (newOffset - groupSplitPrevOffset) / Math.max(1e-6, dt);
+            groupSplitPrevOffset = newOffset;
+            groupSplitOffset = newOffset;
+            groupSplitProgress = offsetNorm;
+          }
+        } else {
+          groupSplitMaxOffset = 0;
+          groupSplitOffsetVelocity = 0;
+          groupSplitOffset = 0;
+          groupSplitPrevOffset = 0;
+          groupSplitProgress = 0;
+        }
+        // ==== Random Elongation and Metaball Detachment ====
+        // Calculate blob centroid (weighted average of non-detached blobs)
+        let centroid = { x: 0, y: 0, totalMass: 0, count: 0 };
+        for (let i = 0; i < BLOB_COUNT; i++) {
+          if (!detachedBlobs.has(i)) {
+            const b = blobs[i];
+            const mass = b.r * b.r;
+            centroid.x += b.x * mass;
+            centroid.y += b.y * mass;
+            centroid.totalMass += mass;
+            centroid.count++;
+          }
+        }
+        if (centroid.count > 0 && centroid.totalMass > 0) {
+          centroid.x /= centroid.totalMass;
+          centroid.y /= centroid.totalMass;
+        } else {
+          // Fallback to heart if no attached blobs
+          centroid.x = heart.x;
+          centroid.y = heart.y;
+        }
+        
+        // Random elongation trigger
+        if (ELONGATION_ENABLED && !groupSplitActive && (t - lastElongationTime) >= ELONGATION_INTERVAL) {
+          if (Math.random() < ELONGATION_CHANCE && !isElongated) {
+            isElongated = true;
+            elongationStartTime = t;
+            // Random elongation direction
+            const angle = Math.random() * Math.PI * 2;
+            elongationDirection.x = Math.cos(angle);
+            elongationDirection.y = Math.sin(angle);
+            // Energy and color shift
+            bumpEnergy(SPLIT_ENERGY_BOOST * 1.2, (Math.random() < 0.5 ? -1 : 1));
+            const colorShift = SPLIT_COLOR_SHIFT * (Math.random() < 0.5 ? 1 : -1);
+            splitColorShiftTarget.A = colorShift;
+            splitColorShiftTarget.B = colorShift * 0.7;
+            splitColorShiftTarget.C = colorShift * 0.5;
+            lastElongationTime = t;
+          } else {
+            lastElongationTime = t;
+          }
+        }
+        
+        // Check if elongation should end
+        if (isElongated && (t - elongationStartTime) >= ELONGATION_DURATION) {
+          isElongated = false;
+        }
+        
+        // Field-based merge detection: check if detached metaballs are touching main blob
+        for (let i of detachedBlobs) {
+          const b = blobs[i];
+          if ((t - detachedTimes[i]) < SPLIT_MIN_SEPARATION_TIME) {
+            continue;
+          }
+          // Calculate field value at detached blob position (from attached blobs only)
+          let fieldValue = 0;
+          let isOverlapping = false;  // Check for physical overlap
+          for (let j = 0; j < BLOB_COUNT; j++) {
+            if (!detachedBlobs.has(j)) {
+              const other = blobs[j];
+              const dx = b.x - other.x;
+              const dy = b.y - other.y;
+              const dist = Math.hypot(dx, dy);
+              const sumRadii = b.r + other.r;
+              
+              // Check if metaballs are physically overlapping (distance-based)
+              if (dist < sumRadii * MERGE_OVERLAP_THRESHOLD) {
+                isOverlapping = true;
+              }
+              
+              // Calculate field contribution
+              const r2 = other.r * other.r;
+              const gi = Math.exp(-(dx*dx + dy*dy) / (2 * r2));
+              fieldValue += gi;
+            }
+          }
+          // Also check distance as secondary condition (for performance)
+          const dx = b.x - centroid.x;
+          const dy = b.y - centroid.y;
+          const dist = Math.hypot(dx, dy);
+          const isCloseEnough = dist < SPONTANEOUS_SPLIT_DISTANCE * 1.5;  // Increased from 1.2 for more responsive merging
+          
+          // Merge if physically overlapping OR field overlap is strong OR if close enough with some field
+          if (isOverlapping || fieldValue > MERGE_FIELD_THRESHOLD || (fieldValue > MERGE_FIELD_MIN && isCloseEnough)) {
+            if (detachedBlobs.delete(i)) {
+              detachedTimes[i] = -Infinity;
+              detachedPhases[i] = 0;
+              // Gentle damping to avoid bounce on merge
+              b.vx *= DETACHED_REATTACH_DAMP;
+              b.vy *= DETACHED_REATTACH_DAMP;
+              // Small energy bump on re-attachment
+              bumpEnergy(SPLIT_ENERGY_BOOST * 0.2, (Math.random() < 0.5 ? -1 : 1));
+            }
+          }
+        }
+        
         for (let i = 0; i < BLOB_COUNT; i++) {
           const b = blobs[i];
-          // orbit target around heart + subtle jitter
-          b.ang += b.rate * dt;
-          const jx = (noise(t*0.5 + b.seed) - 0.5) * 0.06;
-          const jy = (noise(t*0.5 + b.seed + 100.0) - 0.5) * 0.06;
-          const tx = heart.x + (b.orbit + jx*0.5) * Math.cos(b.ang);
-          const ty = heart.y + (b.orbit + jy*0.5) * Math.sin(b.ang);
+          const isDetached = detachedBlobs.has(i);
+          
+        if (isDetached) {
+          // Detached metaball: bubble up, then fall back down and merge
+          const halfXScene = (width/height)*0.5, halfYScene = 0.5;
+          const topBoundary = halfYScene - b.r * 0.5;  // Top boundary accounting for radius
+          const distFromTop = topBoundary - b.y;  // Distance from top (positive when below top)
+          
+          // Determine if we should bubble up or fall down
+          const shouldFall = distFromTop < DETACHED_TOP_TURNAROUND;
+          
+          if (shouldFall) {
+            // Falling phase: push downward to merge with blob
+            b.vy += DETACHED_FALL_SPEED * dt;
+          } else {
+            // Rising phase: bubble upward
+            b.vy -= DETACHED_BUOYANCY * dt;
+          }
+          
+          // Gentle drift (random walk using noise) - horizontal only
+          const driftX = (noise(t * 0.8 + b.seed) - 0.5) * DETACHED_DRIFT_STRENGTH;
+          b.vx += driftX * dt;
+          
+          // Swirling/orbital motion (circular drift pattern for organic movement) - horizontal only
+          const swirlAngle = detachedPhases[i] + t * DETACHED_SWIRL_SPEED;
+          const swirlX = Math.cos(swirlAngle) * DETACHED_SWIRL_RADIUS * DETACHED_DRIFT_STRENGTH;
+          b.vx += swirlX * dt;
+          
+          // Boundary avoidance (horizontal only - keep in view)
+          const margin = 0.15;  // Larger safe zone
+          let boundaryX = 0;
+          if (b.x < -halfXScene + margin) {
+            const distToEdge = (-halfXScene + margin) - b.x;
+            if (distToEdge < DETACHED_BOUNDARY_EDGE_DISTANCE) {
+              boundaryX = DETACHED_BOUNDARY_AVOID * distToEdge;  // Proportional to distance
+            }
+          } else if (b.x > halfXScene - margin) {
+            const distToEdge = b.x - (halfXScene - margin);
+            if (distToEdge < DETACHED_BOUNDARY_EDGE_DISTANCE) {
+              boundaryX = -DETACHED_BOUNDARY_AVOID * distToEdge;
+            }
+          }
+          b.vx += boundaryX * dt;
+          
+          // Attraction toward main blob (stronger when falling to guide merge)
+          // Calculate field value at detached metaball position
+          let fieldValue = 0;
+          for (let j = 0; j < BLOB_COUNT; j++) {
+            if (!detachedBlobs.has(j)) {
+              const other = blobs[j];
+              const dx = b.x - other.x;
+              const dy = b.y - other.y;
+              const r2 = other.r * other.r;
+              const gi = Math.exp(-(dx*dx + dy*dy) / (2 * r2));
+              fieldValue += gi;
+            }
+          }
+          
+          // Attraction toward centroid (stronger when falling)
+          const dxCent = centroid.x - b.x;
+          const dyCent = centroid.y - b.y;
+          const distCent = Math.hypot(dxCent, dyCent);
+          if (distCent > 1e-6) {
+            const dirX = dxCent / distCent;
+            const dirY = dyCent / distCent;
+            // When falling, use stronger attraction to guide back to blob
+            const attractStrength = shouldFall 
+              ? DETACHED_ATTRACTION_STRENGTH * 1.5  // 50% stronger when falling
+              : DETACHED_ATTRACTION_STRENGTH * (fieldValue > 0.15 ? (fieldValue - 0.15) * 0.5 : 0);
+            b.vx += dirX * attractStrength * dt;
+            b.vy += dirY * attractStrength * dt;
+          }
+          
+          // Apply damping
+          b.vx *= Math.pow(DETACHED_DRAG, dt);
+          b.vy *= Math.pow(DETACHED_DRAG, dt);
+          
+          // Minimum velocity enforcement (prevent getting stuck)
+          const speed = Math.hypot(b.vx, b.vy);
+          if (speed < DETACHED_MIN_VELOCITY) {
+            // If too slow, add random push to keep moving
+            const pushAngle = Math.random() * TAU;
+            b.vx += Math.cos(pushAngle) * DETACHED_VELOCITY_BOOST * dt;
+            b.vy += Math.sin(pushAngle) * DETACHED_VELOCITY_BOOST * dt;
+          } else if (speed > DETACHED_MAX_SPEED) {
+            // Cap speed
+            const scale = DETACHED_MAX_SPEED / speed;
+            b.vx *= scale;
+            b.vy *= scale;
+          }
+          
+          // Subtle rejection force against boundaries (gentle push away from edges)
+          const baseHX = (width/height)*0.5, baseHY = 0.5;
+          let rejectX = 0, rejectY = 0;
+          
+          // Horizontal rejection (left and right edges)
+          if (b.x < -baseHX + DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToLeft = (-baseHX + DETACHED_BOUNDARY_REJECT_DISTANCE) - b.x;
+            const strength = Math.min(1.0, distToLeft / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            rejectX = DETACHED_BOUNDARY_REJECT * strength;  // Push right (away from left edge)
+          } else if (b.x > baseHX - DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToRight = b.x - (baseHX - DETACHED_BOUNDARY_REJECT_DISTANCE);
+            const strength = Math.min(1.0, distToRight / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            rejectX = -DETACHED_BOUNDARY_REJECT * strength;  // Push left (away from right edge)
+          }
+          
+          // Vertical rejection (top and bottom edges)
+          if (b.y < -baseHY + DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToTop = (-baseHY + DETACHED_BOUNDARY_REJECT_DISTANCE) - b.y;
+            const strength = Math.min(1.0, distToTop / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            rejectY = DETACHED_BOUNDARY_REJECT * strength;  // Push down (away from top edge)
+          } else if (b.y > baseHY - DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToBottom = b.y - (baseHY - DETACHED_BOUNDARY_REJECT_DISTANCE);
+            const strength = Math.min(1.0, distToBottom / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            // Only reject from bottom if not falling (when falling, we want to merge)
+            if (!shouldFall) {
+              rejectY = -DETACHED_BOUNDARY_REJECT * strength;  // Push up (away from bottom edge)
+            }
+          }
+          
+          b.vx += rejectX * dt;
+          b.vy += rejectY * dt;
+          
+          // Hard boundary constraints as fallback (exactly screen size, no extra radius padding)
+          if (b.x < -baseHX) { 
+            b.x = -baseHX; 
+            if (b.vx < 0) b.vx = 0;  // Stop inward velocity
+          }
+          if (b.x > baseHX) { 
+            b.x = baseHX; 
+            if (b.vx > 0) b.vx = 0;  // Stop inward velocity
+          }
+          if (b.y < -baseHY) { 
+            b.y = -baseHY; 
+            if (b.vy < 0) b.vy = 0;  // Stop inward velocity
+          }
+          if (b.y > baseHY) { 
+            b.y = baseHY; 
+            if (b.vy > 0) b.vy = 0;  // Stop inward velocity
+          }
+          
+          // Strong upward force when near bottom (especially corners) to prevent getting stuck
+          const distFromBottom = baseHY - b.y;  // Distance from bottom (positive when above bottom)
+          if (distFromBottom < 0.15 && !shouldFall) {
+            // Near bottom and not falling - add strong upward force, stronger in corners
+            const distFromLeft = Math.abs(b.x + baseHX);
+            const distFromRight = Math.abs(b.x - baseHX);
+            const nearCorner = Math.min(distFromLeft, distFromRight) < 0.15;
+            const upwardBoost = nearCorner ? 4.0 : 2.5;  // Extra strong in corners
+            const proximityFactor = 1.0 - distFromBottom / 0.15;  // Stronger when closer to bottom
+            b.vy -= DETACHED_BUOYANCY * upwardBoost * proximityFactor * dt;
+          }
+          
+          // Ensure upward velocity when rising (not falling) to prevent getting stuck
+          if (!shouldFall && b.vy > -0.01) {
+            // If not falling and velocity is too low/positive, ensure upward movement
+            b.vy = Math.min(b.vy, -DETACHED_BUOYANCY * 0.5);
+          }
+        } else {
+            // Attached metaball: orbit around heart with optional elongation
+            b.ang += b.rate * dt;
+            const jx = (noise(t*0.5 + b.seed) - 0.5) * 0.06;
+            const jy = (noise(t*0.5 + b.seed + 100.0) - 0.5) * 0.06;
+            
+          // Calculate base orbit
+          const baseOrbitRadius = b.orbit + jx * 0.5;
+          let orbitRadius = baseOrbitRadius;
+          let orbitGain = BLOB_ORBIT_K;
+            
+            // Apply elongation if active - gradual, organic stretch through orbit radius only
+            if (isElongated) {
+              const elongationAge = t - elongationStartTime;
+              // Very gradual ramp up over 50% of duration for organic feel
+              const elongationProgress = Math.min(1.0, elongationAge / (ELONGATION_DURATION * 0.5));
+              // Gradual fade out over last 40% of duration
+              const elongationFade = Math.min(1.0, (ELONGATION_DURATION - elongationAge) / (ELONGATION_DURATION * 0.4));
+              const elongationFactor = elongationProgress * elongationFade;
+              
+              // Project blob position relative to heart onto elongation direction
+              const relX = b.x - heart.x;
+              const relY = b.y - heart.y;
+              const dot = relX * elongationDirection.x + relY * elongationDirection.y;
+              // If blob is in elongation direction, gradually stretch orbit radius (no direct push - organic movement)
+            if (dot > ELONGATION_MIN_DIRECTION) {
+              const stretchFactor = 1.0 + (ELONGATION_STRENGTH - 1.0) * elongationFactor;
+              const targetRadius = baseOrbitRadius * stretchFactor;
+              orbitRadius = baseOrbitRadius + (targetRadius - baseOrbitRadius) * 0.7;
+              orbitGain = BLOB_ORBIT_K * (0.55 + 0.25 * (1.0 - elongationFactor));
+              }
+            }
+            
+            let tx = heart.x + orbitRadius * Math.cos(b.ang);
+            let ty = heart.y + orbitRadius * Math.sin(b.ang);
 
-          const ax = (tx - b.x) * BLOB_ORBIT_K + (noise(t*0.8 + b.seed*2) - 0.5) * BLOB_NOISE_PUSH;
-          const ay = (ty - b.y) * BLOB_ORBIT_K + (noise(t*0.8 + b.seed*2 + 50.0) - 0.5) * BLOB_NOISE_PUSH;
-          b.vx += ax * dt;
-          b.vy += ay * dt;
+            if (groupSplitOffset > 1e-5) {
+              const side = splitGroups[i] >= 0 ? 1 : -1;
+              const offset = groupSplitOffset * side;
+              tx += groupSplitAxis.x * offset;
+              ty += groupSplitAxis.y * offset;
+              const relax = clamp(1 - 0.35 * groupSplitProgress, 0.55, 1.0);
+              orbitGain *= relax;
+              if (MASS_BASED_SPLIT_ENABLED) {
+                const invMass = MASS_INVERSE_SCALE / Math.max(0.05, b.r * b.r);
+                const massFactor = clamp(invMass, 0.65, 2.8);
+                tx += groupSplitAxis.x * offset * (massFactor - 1) * 0.12;
+                ty += groupSplitAxis.y * offset * (massFactor - 1) * 0.12;
+              }
+              const velAlongAxis = b.vx * groupSplitAxis.x + b.vy * groupSplitAxis.y;
+              const targetAxisVel = groupSplitOffsetVelocity * side;
+              const adjust = (targetAxisVel - velAlongAxis) * 0.25;
+              b.vx += groupSplitAxis.x * adjust;
+              b.vy += groupSplitAxis.y * adjust;
+            }
+            
+          const ax = (tx - b.x) * orbitGain + (noise(t*0.8 + b.seed*2) - 0.5) * BLOB_NOISE_PUSH;
+          const ay = (ty - b.y) * orbitGain + (noise(t*0.8 + b.seed*2 + 50.0) - 0.5) * BLOB_NOISE_PUSH;
+            b.vx += ax * dt;
+            b.vy += ay * dt;
+          }
 
           // body rejection against cursor (metaball union)
-          if (Fcursor > BODY_REJECT_ISO) {
+          // When cursor is stationary, blob wraps around it tangentially instead of bouncing
+          // Only apply if cursor is actually in window
+          if (cursorInWindow && Fcursor > BODY_REJECT_ISO && !isDetached) {
             const gi = gAtCursor[i];
             if (gi > 0.0005) {
-              const invr2 = 1.0 / (b.r * b.r);
-              let fx = (b.x - sScene.x) * invr2 * BODY_REJECT_GAIN * gi;
-              let fy = (b.y - sScene.y) * invr2 * BODY_REJECT_GAIN * gi;
-              const fmag = Math.hypot(fx, fy);
-              if (fmag > BODY_REJECT_MAX) { const k = BODY_REJECT_MAX / fmag; fx *= k; fy *= k; }
-              b.vx += fx * dt * 60.0;
-              b.vy += fy * dt * 60.0;
+              const dx = b.x - sScene.x;
+              const dy = b.y - sScene.y;
+              const dist = Math.hypot(dx, dy);
+              
+              // Check if cursor is stationary (moving very slowly)
+              const cursorSpeed = Math.hypot(lastMouseSceneVel.x, lastMouseSceneVel.y);
+              const isStationary = cursorSpeed < CURSOR_STATIONARY_THRESHOLD;
+              
+              if (isStationary && dist > 1e-6) {
+                // Stationary cursor: minimal interference - just slight shift away, let natural movement continue
+                const nx = dx / dist;  // radial direction (from cursor to blob)
+                const ny = dy / dist;
+                
+                // Very subtle radial push away (much weaker than before)
+                const invr2 = 1.0 / (b.r * b.r);
+                const subtlePush = invr2 * BODY_REJECT_GAIN * gi * 0.3;  // 30% of normal rejection
+                let fx = dx * subtlePush;
+                let fy = dy * subtlePush;
+                
+                const fmag = Math.hypot(fx, fy);
+                if (fmag > BODY_REJECT_MAX * 0.3) { const k = (BODY_REJECT_MAX * 0.3) / fmag; fx *= k; fy *= k; }
+                b.vx += fx * dt * 60.0;
+                b.vy += fy * dt * 60.0;
+              } else if (dist > 1e-6) {
+                // Moving cursor: use stronger radial rejection to visually split the blob
+                // Scale rejection force with cursor speed for more dramatic splitting
+                const cursorSpeed = Math.hypot(lastMouseSceneVel.x, lastMouseSceneVel.y);
+                const speedFactor = 1.0 + cursorSpeed * SPLIT_SPEED_SCALE;  // Stronger when moving faster
+                const invr2 = 1.0 / (b.r * b.r);
+                let fx = dx * invr2 * SPLIT_REJECT_GAIN * gi * speedFactor;
+                let fy = dy * invr2 * SPLIT_REJECT_GAIN * gi * speedFactor;
+                
+                // NEW: Check if cursor is pushing metaball away from centroid (promote split)
+                const dxCent = b.x - centroid.x;
+                const dyCent = b.y - centroid.y;
+                const distFromCentroid = Math.hypot(dxCent, dyCent);
+                
+                // Direction from cursor to metaball
+                const pushDirX = dx / dist;
+                const pushDirY = dy / dist;
+                
+                // Direction from centroid to metaball
+                const centroidDirX = dxCent / (distFromCentroid + 1e-6);
+                const centroidDirY = dyCent / (distFromCentroid + 1e-6);
+                
+                // Dot product: if > 0, cursor is pushing away from centroid
+                const dot = pushDirX * centroidDirX + pushDirY * centroidDirY;
+                
+                // Enhance push if cursor is pushing away from centroid and metaball is already somewhat separated
+                if (dot > 0.7 && distFromCentroid > SPONTANEOUS_SPLIT_DISTANCE * 0.6) {
+                  // Cursor is pushing metaball away from centroid - enhance the push to promote split
+                  const enhanceFactor = 1.0 + (dot - 0.7) * 0.5;  // 1.0 to 1.15 multiplier
+                  fx *= enhanceFactor;
+                  fy *= enhanceFactor;
+                }
+                
+                const fmag = Math.hypot(fx, fy);
+                // Use higher max force when moving to allow more separation
+                const maxForce = SPLIT_REJECT_MAX;
+                if (fmag > maxForce) { const k = maxForce / fmag; fx *= k; fy *= k; }
+                b.vx += fx * dt * 60.0;
+                b.vy += fy * dt * 60.0;
+              }
             }
           }
 
-          // mouse contact: smaller disk
-          const dxm = sScene.x - b.x, dym = sScene.y - b.y;
-          const dist = Math.hypot(dxm, dym);
-          const rContact = b.r * CONTACT_RADIUS_MULT;
-          if (dist <= rContact + CURSOR_RADIUS) {
+          // mouse contact: smaller disk (only if cursor is in window)
+          if (cursorInWindow) {
+            const dxm = sScene.x - b.x, dym = sScene.y - b.y;
+            const dist = Math.hypot(dxm, dym);
+            const rContact = b.r * CONTACT_RADIUS_MULT;
+            if (dist <= rContact + CURSOR_RADIUS) {
             touchingBlob = true;
             const nmx = dist > 1e-6 ? dxm / dist : 0.0;
             const nmy = dist > 1e-6 ? dym / dist : 0.0;
@@ -980,9 +1630,10 @@
             if (vn < 0) { b.vx -= vn * nmx; b.vy -= vn * nmy; }
             b.vx += lastMouseSceneVel.x * MOUSE_BLOB_PUSH * dt * 30.0;
             b.vy += lastMouseSceneVel.y * MOUSE_BLOB_PUSH * dt * 30.0;
+            }
           }
 
-          if (touchingBlob) interactionEnergyTarget += ENERGY_TOUCH_GAIN * dt;
+          if (touchingBlob && cursorInWindow) interactionEnergyTarget += ENERGY_TOUCH_GAIN * dt;
 
           // damping, clamp & integrate
           b.vx *= isFinite(dampB) ? dampB : BLOB_DAMP_PER_SEC;
@@ -992,24 +1643,69 @@
           b.x  += b.vx * dt;
           b.y  += b.vy * dt;
           
+            // Spontaneous split detection: continuous monitoring of metaball positions
+            // Check if metaball has naturally drifted too far from centroid
+            if (!isDetached) {
+              const dx = b.x - centroid.x;
+              const dy = b.y - centroid.y;
+              const dist = Math.hypot(dx, dy);
+              
+              // Spontaneous split: detach when naturally drifting too far
+              if (dist > SPONTANEOUS_SPLIT_DISTANCE) {
+                if (!detachedBlobs.has(i)) {
+                  detachedBlobs.add(i);
+                  detachedTimes[i] = t;
+                  detachedPhases[i] = Math.random() * TAU;
+                  // Small energy bump on detachment
+                  bumpEnergy(SPLIT_ENERGY_BOOST * 0.3, (Math.random() < 0.5 ? -1 : 1));
+                }
+              }
+            }
+          
           // Validate blob position, velocity, and radius
           b.x = validatePhysicsValue(b.x, heart.x, `blob[${i}].x`);
           b.y = validatePhysicsValue(b.y, heart.y, `blob[${i}].y`);
           b.vx = validatePhysicsValue(b.vx, 0, `blob[${i}].vx`);
           b.vy = validatePhysicsValue(b.vy, 0, `blob[${i}].vy`);
-          b.r = validatePhysicsValue(b.r, 0.22, `blob[${i}].r`);
+          b.r = validatePhysicsValue(b.r, 0.198, `blob[${i}].r`);  // 10% smaller (0.22 * 0.9)
 
-          // borders
+          // Subtle rejection force against boundaries (for attached blobs too)
           const baseHX = (width/height)*0.5, baseHY = 0.5;
-          const halfX = baseHX + b.r * 0.5;
-          const halfY = baseHY + b.r * 0.5;
-          if (b.x < -halfX) { b.x = -halfX; if (b.vx < 0) b.vx = 0; }
-          if (b.x >  halfX) { b.x =  halfX; if (b.vx > 0) b.vx = 0; }
-          if (b.y < -halfY) { b.y = -halfY; if (b.vy < 0) b.vy = 0; }
-          if (b.y >  halfY) { b.y =  halfY; if (b.vy > 0) b.vy = 0; }
+          let rejectX = 0, rejectY = 0;
+          
+          // Horizontal rejection
+          if (b.x < -baseHX + DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToLeft = (-baseHX + DETACHED_BOUNDARY_REJECT_DISTANCE) - b.x;
+            const strength = Math.min(1.0, distToLeft / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            rejectX = DETACHED_BOUNDARY_REJECT * strength;
+          } else if (b.x > baseHX - DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToRight = b.x - (baseHX - DETACHED_BOUNDARY_REJECT_DISTANCE);
+            const strength = Math.min(1.0, distToRight / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            rejectX = -DETACHED_BOUNDARY_REJECT * strength;
+          }
+          
+          // Vertical rejection
+          if (b.y < -baseHY + DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToTop = (-baseHY + DETACHED_BOUNDARY_REJECT_DISTANCE) - b.y;
+            const strength = Math.min(1.0, distToTop / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            rejectY = DETACHED_BOUNDARY_REJECT * strength;
+          } else if (b.y > baseHY - DETACHED_BOUNDARY_REJECT_DISTANCE) {
+            const distToBottom = b.y - (baseHY - DETACHED_BOUNDARY_REJECT_DISTANCE);
+            const strength = Math.min(1.0, distToBottom / DETACHED_BOUNDARY_REJECT_DISTANCE);
+            rejectY = -DETACHED_BOUNDARY_REJECT * strength;
+          }
+          
+          b.vx += rejectX * dt;
+          b.vy += rejectY * dt;
+          
+          // Hard boundary constraints as fallback (exactly screen size, no extra radius padding)
+          if (b.x < -baseHX) { b.x = -baseHX; if (b.vx < 0) b.vx = 0; }
+          if (b.x >  baseHX) { b.x =  baseHX; if (b.vx > 0) b.vx = 0; }
+          if (b.y < -baseHY) { b.y = -baseHY; if (b.vy < 0) b.vy = 0; }
+          if (b.y >  baseHY) { b.y =  baseHY; if (b.vy > 0) b.vy = 0; }
 
-          // breathing radius
-          b.r = 0.22 + 0.04 * noise(t*0.6 + b.seed*3.0);
+          // breathing radius (10% smaller)
+          b.r = (0.22 + 0.04 * noise(t*0.6 + b.seed*3.0)) * 0.9;
         }
 
         // Add/merge a touch mark if in contact (throttled)
@@ -1226,8 +1922,11 @@
             const age = t - rp.t; if (age < 0) continue;
             const rdx = b.x - rp.x, rdy = b.y - rp.y;
             const dist = Math.hypot(rdx, rdy) + 1e-6;
+            // Use per-ripple parameters if available, otherwise use defaults
+            const rpSigma = (rp.sigma && rp.sigma > 0) ? rp.sigma : WAVE_JS.SIGMA;
+            const rpDecay = (rp.decay && rp.decay > 0) ? rp.decay : WAVE_JS.DECAY;
             const phaseDist = dist - WAVE_JS.SPEED * age;
-            const env = Math.exp(-(phaseDist*phaseDist) / (2 * WAVE_JS.SIGMA * WAVE_JS.SIGMA)) * Math.exp(-WAVE_JS.DECAY * age);
+            const env = Math.exp(-(phaseDist*phaseDist) / (2 * rpSigma * rpSigma)) * Math.exp(-rpDecay * age);
             const car = Math.cos(TAU * WAVE_JS.FREQ * phaseDist);
             const ndx = rdx / dist, ndy = rdy / dist;
 
@@ -1307,10 +2006,10 @@
         const dir = Math.max(-1, Math.min(1, dirNoise*0.8 + impulseDir*0.8));
         // Smooth energy usage to prevent rapid speed changes
         const smoothEnergy = Math.min(1.0, interactionEnergy);
-        const speed = PAL_SPEED_BASE * (0.25 + 1.85 * smoothEnergy)
+        const speed = PAL_SPEED_BASE * (0.25 + 2.5 * smoothEnergy)  // Increased from 1.85 to 2.5
                     * (0.45 + 0.55 * Math.abs(dir));
         palPhase += (dir >= 0 ? speed : -speed) * dt;
-        COLOR_SPEED_BOOST = 0.75 + 2.2 * smoothEnergy;
+        COLOR_SPEED_BOOST = 0.75 + 3.5 * smoothEnergy;  // Increased from 2.2 to 3.5 for more pronounced color shift
         
         // Temperature mode: visual feedback - subtle intensity increase when "hot"
         let tempBrightnessBoost = 1.0;
@@ -1400,12 +2099,19 @@
         const ripPacked = new Float32Array(MAX_RIPPLES * 3);
         const ampPacked = new Float32Array(MAX_RIPPLES);
         const colPacked = new Float32Array(MAX_RIPPLES * 3);
+        const sigmaPacked = new Float32Array(MAX_RIPPLES);
+        const decayPacked = new Float32Array(MAX_RIPPLES);
+        const attenPacked = new Float32Array(MAX_RIPPLES);
         for (let i = 0; i < count && i < ripples.length; i++) {
           const r = ripples[i];
           ripPacked[i*3 + 0] = isFinite(r.x) ? r.x : 0;
           ripPacked[i*3 + 1] = isFinite(r.y) ? r.y : 0;
           ripPacked[i*3 + 2] = isFinite(r.t) ? r.t : 0;
           ampPacked[i]       = isFinite(r.amp) ? Math.max(0, r.amp) : 0;
+          // Per-ripple wave parameters (0 = use default uniform)
+          sigmaPacked[i]    = isFinite(r.sigma) && r.sigma > 0 ? r.sigma : 0;
+          decayPacked[i]    = isFinite(r.decay) && r.decay > 0 ? r.decay : 0;
+          attenPacked[i]    = isFinite(r.atten) && r.atten > 0 ? r.atten : 0;
           if (r.col && r.col.length >= 3) {
             colPacked[i*3 + 0] = clamp(r.col[0], 0, 1);
             colPacked[i*3 + 1] = clamp(r.col[1], 0, 1);
@@ -1416,6 +2122,9 @@
         shaderProg.setUniform('u_ripples', ripPacked);
         shaderProg.setUniform('u_rippleAmp', ampPacked);
         shaderProg.setUniform('u_rippleCol', colPacked);
+        shaderProg.setUniform('u_rippleSigma', sigmaPacked);
+        shaderProg.setUniform('u_rippleDecay', decayPacked);
+        shaderProg.setUniform('u_rippleAtten', attenPacked);
 
         // pack touch marks with bounds checking
         const touchCount = Math.min(Math.max(0, touchMarks.length), MAX_TOUCH_SAVE);
@@ -1467,8 +2176,11 @@
         // envelope-based ripple culling
         const RIPPLE_ENVELOPE_EPS = 0.01;     // minimum envelope value before culling ripple
         for (let i = ripples.length - 1; i >= 0; i--) {
-          const age = t - ripples[i].t;
-          const upper = Math.exp(-WAVE_JS.DECAY * age) * (ripples[i].amp ?? 1);
+          const rp = ripples[i];
+          const age = t - rp.t;
+          // Use per-ripple decay if available, otherwise use default
+          const rpDecay = (rp.decay && rp.decay > 0) ? rp.decay : WAVE_JS.DECAY;
+          const upper = Math.exp(-rpDecay * age) * (rp.amp ?? 1);
           if (upper < RIPPLE_ENVELOPE_EPS) ripples.splice(i, 1);
         }
 
@@ -1716,41 +2428,94 @@
         };
         
         noFill();
+        noStroke();
         
-        // Draw continuous trail - sample background color at each point for natural look
-        for (let i = 1; i < dragPath.length; i++) {
+        // Draw smooth continuous water trail using curveVertex for smooth bezier curves
+        // Build a smooth path with proper fade-out
+        const points = [];
+        for (let i = 0; i < dragPath.length; i++) {
           const age = t - dragPath[i].t;
           const fade = Math.max(0, 1 - age / DRAG_STREAK_DECAY);
+          if (fade > 0.01) {
+            const p = sceneToScreen(dragPath[i].x, dragPath[i].y);
+            points.push({ x: p.x, y: p.y, fade, age });
+          }
+        }
+        
+        if (points.length < 2) {
+          pop();
+          return;
+        }
+        
+        // Draw smooth continuous water trail as a filled shape
+        // Create a smooth ribbon-like trail using QUAD_STRIP
+        noStroke();
+        
+        // Draw outer glow layer (softer, wider)
+        for (let pass = 0; pass < 2; pass++) {
+          const isGlow = pass === 0;
+          const trailWidth = isGlow ? 12 : 6;
+          const baseAlpha = isGlow ? 0.2 : 0.7;
           
-          if (fade > 0.02) { // Only draw if visible
-            const p1 = sceneToScreen(dragPath[i-1].x, dragPath[i-1].y);
-            const p2 = sceneToScreen(dragPath[i].x, dragPath[i].y);
+          beginShape(QUAD_STRIP);
+          for (let i = 0; i < points.length; i++) {
+            const p = points[i];
+            const width = trailWidth * (0.4 + 0.6 * p.fade);
+            const alpha = baseAlpha * p.fade;
             
-            // Sample background color at midpoint for this segment
-            const midX = (dragPath[i-1].x + dragPath[i].x) * 0.5;
-            const midY = (dragPath[i-1].y + dragPath[i].y) * 0.5;
-            const bgCol = sampleBaseColorAt(midX, midY);
+            // Calculate perpendicular direction for trail width
+            let perpX = 0, perpY = 0;
+            if (i === 0 && points.length > 1) {
+              // First point: use direction to next point
+              const dx = points[1].x - p.x;
+              const dy = points[1].y - p.y;
+              const len = Math.hypot(dx, dy);
+              if (len > 0) {
+                perpX = -dy / len;
+                perpY = dx / len;
+              }
+            } else if (i === points.length - 1 && points.length > 1) {
+              // Last point: use direction from previous point
+              const dx = p.x - points[i-1].x;
+              const dy = p.y - points[i-1].y;
+              const len = Math.hypot(dx, dy);
+              if (len > 0) {
+                perpX = -dy / len;
+                perpY = dx / len;
+              }
+            } else if (points.length > 2) {
+              // Middle points: average direction
+              const dx1 = points[i+1].x - p.x;
+              const dy1 = points[i+1].y - p.y;
+              const dx2 = p.x - points[i-1].x;
+              const dy2 = p.y - points[i-1].y;
+              const dx = (dx1 + dx2) * 0.5;
+              const dy = (dy1 + dy2) * 0.5;
+              const len = Math.hypot(dx, dy);
+              if (len > 0) {
+                perpX = -dy / len;
+                perpY = dx / len;
+              }
+            }
             
-            // Create a lighter, more saturated version for the wake effect
+            // Sample background color at this point
+            const pathIdx = Math.floor(i * dragPath.length / points.length);
+            const bgCol = sampleBaseColorAt(dragPath[pathIdx].x, dragPath[pathIdx].y);
+            
+            // Create wake color (lighter, more saturated)
             const wakeCol = [
-              Math.min(1, bgCol[0] * 1.3 + 0.1),
-              Math.min(1, bgCol[1] * 1.3 + 0.1),
-              Math.min(1, bgCol[2] * 1.3 + 0.1)
+              Math.min(1, bgCol[0] * 1.4 + 0.15),
+              Math.min(1, bgCol[1] * 1.4 + 0.15),
+              Math.min(1, bgCol[2] * 1.4 + 0.15)
             ];
             
-            const alpha = fade * 180; // Max opacity for wake
+            fill(wakeCol[0] * 255, wakeCol[1] * 255, wakeCol[2] * 255, alpha * 255);
             
-            // Draw main trail line with variable width (wider when fresh, thinner when old)
-            const width = 2 + fade * 3; // 2-5 pixels wide
-            strokeWeight(width);
-            stroke(wakeCol[0] * 255, wakeCol[1] * 255, wakeCol[2] * 255, alpha);
-            line(p1.x, p1.y, p2.x, p2.y);
-            
-            // Draw subtle glow effect (softer, more transparent)
-            strokeWeight(width * 2);
-            stroke(wakeCol[0] * 255, wakeCol[1] * 255, wakeCol[2] * 255, alpha * 0.25);
-            line(p1.x, p1.y, p2.x, p2.y);
+            // Create two vertices for the ribbon (left and right sides)
+            vertex(p.x + perpX * width * 0.5, p.y + perpY * width * 0.5);
+            vertex(p.x - perpX * width * 0.5, p.y - perpY * width * 0.5);
           }
+          endShape();
         }
         
         // Clean up old path points (older than decay time)
@@ -2105,9 +2870,14 @@
         };
         bubbles.splice(j, 1);
 
-        // Spawn a subtle wave at merge location (weaker than click waves to avoid excessive bobbing)
+        // Spawn a subtle wave at merge location with much smaller radius and faster decay
         const amp = MERGE_RIPPLE_BASE + MERGE_RIPPLE_SCALE * sizeNorm;
-        ripples.push({ x, y, t: t, amp, col: sampleBaseColorAt(x, y) });
+        ripples.push({ 
+          x, y, t: t, amp, col: sampleBaseColorAt(x, y),
+          sigma: MERGE_WAVE_SIGMA,  // Much narrower waves
+          decay: MERGE_WAVE_DECAY,  // Much faster decay
+          atten: MERGE_WAVE_ATTEN   // Higher attenuation (shorter range)
+        });
         if (ripples.length > MAX_RIPPLES) ripples.shift();
         // Re-enabled merge energy bump (reduced gain to avoid runaway color speed)
         bumpEnergy(ENERGY_MERGE_BASE + ENERGY_MERGE_SCALE*sizeNorm, (Math.random()<0.5?-1:1));
@@ -2136,7 +2906,9 @@
        * @returns {void}
        */
       function updateHue(label, base, seed, biasX, biasY){
-        const nH = noise(t * (SPEED_COLOR) + seed + biasX * 0.25 + biasY * 0.2);
+        // Use COLOR_SPEED_BOOST to make color changes more pronounced when energy is high
+        const colorSpeed = SPEED_COLOR * COLOR_SPEED_BOOST;
+        const nH = noise(t * colorSpeed + seed + biasX * 0.25 + biasY * 0.2);
         const deltaH = (nH - 0.5) * 2 * HUE_JITTER_DEG;
         const target = wrapHue(base.h + deltaH);
         if (label === 'A') hueA = lerpHue(hueA, target, EASE_HUE_DT);
